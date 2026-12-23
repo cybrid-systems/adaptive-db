@@ -40,7 +40,8 @@ adaptive-db = { git = "https://github.com/cybrid-systems/adaptive-db", version =
 ## 文档与路线图
 
 - 设计文档：[docs/design.md](docs/design.md)
-- 路线图与迭代 issue：见仓库 Issues 中的总览单
+- 路线图总览：[#7](https://github.com/cybrid-systems/adaptive-db/issues/7)
+- 迭代子单：[#1 W0-1](https://github.com/cybrid-systems/adaptive-db/issues/1)、[#2 W0-2](https://github.com/cybrid-systems/adaptive-db/issues/2)、[#3 W1-1](https://github.com/cybrid-systems/adaptive-db/issues/3)、[#4 W1-2](https://github.com/cybrid-systems/adaptive-db/issues/4)、[#5 W2-1](https://github.com/cybrid-systems/adaptive-db/issues/5)、[#6 W2-2](https://github.com/cybrid-systems/adaptive-db/issues/6)
 
 ## 许可证
 
