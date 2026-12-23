@@ -1,6 +1,6 @@
 # adaptive-db 设计文档
 
-对标 SQLite 的 Aura 运行时自适应数据库 MVP：Segment 局部索引 + 运行时热重绑。
+对标 SQLite 与 Turso 的 Aura 运行时自适应数据库 MVP：Segment 局部索引 + 运行时热重绑。
 
 本文给出整体架构、数据面与控制面设计、基准规范和模块规划，是迭代 issue 的共同依据。
 
@@ -18,30 +18,54 @@ Aura 的运行时动态变换擅长“策略演进 + 访问路径特化”，但
 
 > 能否让数据面的索引变更足够轻、无锁、可随时丢弃，从而让上层的自适应索引策略和访问路径特化真正可用，并在动态负载下同时拿到接近“少索引”的写入性能和接近“全索引”的查询性能？
 
-### 1.2 为什么选 SQLite
+### 1.2 为什么选 SQLite，并加入 Turso
 
-- 单机、嵌入式、无网络与服务端噪声，结果可复现、易解释。
-- 痛点典型：SQLite 使用静态 B-Tree，完全依赖人事先 `CREATE INDEX`；没有自适应索引。
-- 可通过 Python 标准库 `sqlite3` 直接驱动，基准脚本无需额外服务。
-- 备选：若后续偏分析/聚合负载，可加 DuckDB 作为第二个对照，不在 MVP 范围内。
+- **SQLite**：单机、嵌入式、无网络与服务端噪声，结果可复现、易解释；使用静态 B-Tree，索引完全依赖人事先 `CREATE INDEX`，没有自适应索引；可通过 Python 标准库 `sqlite3` 直接驱动。
+- **Turso**（Rust 重写的 SQLite，原 Limbo）：兼容 SQLite 文件格式与 SQL，同样依赖静态 `CREATE INDEX`，但在并发写入上有自己的强项——MVCC（`PRAGMA journal_mode = 'mvcc'` + `BEGIN CONCURRENT`）允许多个连接同时写，配合 group commit 降低并发写的尾延迟。只拿 SQLite 做对照，会被质疑“挑了并发写较弱的对手”；加入 Turso 后，并发写入阶段由 Turso 的真实强项来检验 adaptive-db。
+- 可通过 Python 包 `pyturso`（`import turso`，API 与 `sqlite3` 兼容）嵌入式驱动 Turso，无需服务端。
+- 备选：若后续偏分析/聚合负载，可加 DuckDB 作为额外对照，不在 MVP 范围内。
 
-### 1.3 三方同场公平对比规则
+### 1.3 对照矩阵（杜绝草人基准）
 
-| 对照 | 索引配置 | 预期表现 |
+对照由 **SQLite、Turso、adaptive-db** 同场组成。SQLite 与 Turso 都是静态索引引擎，各自跑三档真实配置：
+
+| 档位 | 索引配置 | 角色 |
 |---|---|---|
-| **SQLite-PK-only** | 只有 `id` 主键 | 写入最快；阶段 2/3/4 的过滤与范围查询退化为全表扫描 |
-| **SQLite-Full-Index** | 主键 + 预先建好漂移负载会用到的全部组合索引：`(tenant_id, status)`、`(ts, amount)`、`(tag, status)`、`(status, amount)` | 查询稳定；写入吞吐与空间占用明显吃亏 |
-| **adaptive-db** | 初始只有主键/Segment 顺序布局，索引随负载自动生长与回收 | 写入接近 PK-only；负载切换后数秒内查询 P99 收敛；索引内存封顶 |
+| **Default-DBA** | `PRIMARY KEY(id)` + `CREATE INDEX idx_ts ON events(ts)` + `CREATE INDEX idx_tenant_ts ON events(tenant_id, ts)` | **主力真实对照**：模拟真实工程师上线第一天会建的常规索引（主键、时间范围、租户时间线看板）。阶段 1 的查询它都能走索引；阶段 2/3 的新谓词它可以借助 `tenant_id` 或 `ts` 前缀缩小范围后再过滤，**不是全表扫描**。 |
+| **Full-Index** | Default-DBA 的全部索引 + 4 个阶段会用到的复合索引：`(tenant_id, status, tag)`、`(ts, amount)`、`(tag, status)`、`(status, amount)` | **过度防御对照**：事先知道全部负载、把索引建满的理想上界，用来展示写放大、磁盘与内存代价。 |
+| **PK-Only** | 只有 `PRIMARY KEY(id)` | **仅作下界参考**，不作为主要结论中的对手，也不用来宣称胜利。 |
 
-公平性要求：
+因此同场共 7 个配置：SQLite-{Default-DBA, Full-Index, PK-Only}、Turso-{Default-DBA, Full-Index, PK-Only}、adaptive-db。
 
-1. **同数据**：三方从同一个固定种子生成的同一份数据集文件加载（CSV 或逐行插入脚本），行数、取值分布完全一致。
-2. **同查询语义**：每个查询模板在三方返回相同结果；每个阶段抽样校验结果的行数与校验和（checksum），不一致即判该次运行无效。
-3. **同进程模型**：都在单进程内嵌入式执行；SQLite 通过 Python `sqlite3` 调用，adaptive-db 在同一台机器、同一 Aura 版本下运行。
-4. **同持久化等级**：SQLite 使用 `PRAGMA journal_mode=WAL`、`PRAGMA synchronous=NORMAL`，并记录 `cache_size`、`page_size`、`temp_store`；adaptive-db 的 Delta 刷盘与快照持久化采用同等持久化等级，并在报告中写明。MVP 阶段若 adaptive-db 先做纯内存版本，必须同时给出 SQLite `:memory:` 或等价配置的对照，不能拿内存实现对磁盘 SQLite。
+- adaptive-db 初始布局与 Default-DBA 对齐：主键 + Segment 顺序布局（`ts` 单调递增，Segment 本身按时间有序，ZoneMap 可承担 `ts` 范围裁剪），其余索引随负载自动生长与回收。
+- **不人为削弱 Turso**：
+  - 报告记录 Turso 版本（`SELECT turso_version()` 与 `pyturso` 包版本）、`journal_mode`（`wal` / `mvcc`）、`synchronous`、`cache_size`、`page_size`。
+  - 单写者阶段 Turso 使用与 SQLite 相同的 WAL 配置；并发写入阶段（阶段 4，以及阶段 1 的并发写子场景）Turso 额外以 MVCC + `BEGIN CONCURRENT` 运行一档 `Turso-MVCC-Default-DBA`（必要时再加 `Turso-MVCC-Full-Index`），让它发挥真实并发写强项；冲突错误按官方要求回滚重试并计入吞吐与延迟。
+  - Turso 的查询计划用 `EXPLAIN QUERY PLAN` 记录，确认它确实使用了已建索引。
+- **不人为削弱 Default-DBA**：Default-DBA 的查询由 SQLite/Turso 优化器自行选择索引；`ANALYZE` 在加载后执行一次，避免优化器因缺少统计信息选错计划。
+
+### 1.4 与 Arctic（OSDI '26）的关系
+
+[Arctic](https://usenix.org/conference/osdi26/presentation/ni)（[代码](https://github.com/nwtnni/arctic)）是 Rust 实现的**无锁并发自适应基数树（Lock-Free ART）**，提供无锁、高性能且支持范围扫描的有序索引，并配套基于操作键（operation keys）近似可达指针的安全内存回收方案（Hazard Keys 思路）。论文将其集成进 RocksDB 与 Turso，在写密集基准上相对各自默认的 skiplist 索引分别提升最高约 40% 和 12%。
+
+- Arctic 是**底层并发内存索引原语**，不是完整数据库，也不做索引策略决策。它与 adaptive-db 是**上下游参考关系**，而不是同一层的竞争对手。
+- 因此本项目**不做** Arctic 的单索引 YCSB 微基准：那是在比较数据结构实现，而 adaptive-db 要回答的是“负载漂移时索引策略能否自动演进”，两者不是同一个问题（苹果比橘子）。
+- 未来若 adaptive-db 的数据面需要多线程并发更新的热 Segment 索引，可借鉴 Arctic 的无锁 ART 与安全内存回收思想，作为局部索引原语引入；这属于数据面实现优化，不改变本项目的对照设计。
+
+### 1.5 公平性与诚实披露准则
+
+1. **同数据**：所有配置从同一个固定种子生成的同一份数据集文件加载（CSV 或逐行插入脚本），行数、取值分布完全一致；运行期间的新增写入序列也由同一随机流生成。
+2. **同查询语义、结果完全一致**：每个查询模板在所有配置返回相同结果；每个阶段抽样校验结果的行数与校验和（checksum），并与全扫描参考实现比对，不一致即判该次运行无效。
+3. **同机器、同进程模型**：都在同一台机器上嵌入式执行；SQLite 通过 Python `sqlite3`、Turso 通过 `pyturso` 调用，adaptive-db 使用同一 Aura 版本。并发写入阶段各方使用相同数量的写连接/线程。
+4. **同持久化级别**：SQLite 与 Turso（WAL 档）使用 `PRAGMA journal_mode=WAL`、`PRAGMA synchronous=NORMAL`，记录 `cache_size`、`page_size`、`temp_store`、`mmap_size`；Turso MVCC 档记录 `journal_mode=mvcc` 与相同的 `synchronous`。adaptive-db 的 Delta 刷盘与快照持久化采用同等持久化等级，并在报告中写明。MVP 阶段若 adaptive-db 先做纯内存版本，必须同时给出 SQLite/Turso `:memory:` 或等价配置的对照，不能拿内存实现对磁盘数据库。
 5. **同预热与计时口径**：相同的预热查询数；延迟按单条查询端到端计时（含参数绑定与结果读取）；吞吐按阶段内完成的操作数 / 墙钟时间。
-6. **不调参偏向**：SQLite-Full-Index 的索引集合在基准开始前一次性建好，运行中不人工干预；adaptive-db 不允许读取未来阶段的负载信息（不做离线预知）。
-7. **重复运行**：每个配置至少运行 5 次，报告中位数与离散度（min/max 或 P25/P75）。
+6. **不调参偏向**：静态引擎的索引集合在基准开始前一次性建好，运行中不人工干预，也不在阶段切换时临时 `CREATE INDEX`（另设一个“人工发现慢查询后补建索引”的参考曲线时，必须单独标注为人工干预场景）；adaptive-db 不允许读取未来阶段的负载信息（不做离线预知）。
+7. **重复运行**：每个配置至少 5 次独立运行，报告中位数；查询延迟报告 P50 / P95 / P99，并给出跨运行的离散度（min/max 或 P25/P75）。
+8. **如实同时列出各方输赢区间**：报告必须同时写出 adaptive-db 落后和领先的区间，不得只展示有利阶段。预期需要如实核对的区间包括：
+   - **SQLite / Turso 可能占优**：阶段 1 已有索引覆盖的主键点查与租户时间线查询（成熟 C/Rust 引擎的单行常数更低）；每次负载切换后、adaptive-db 局部索引尚未建好并热切换之前的**冷启动收敛窗口**；高并发、需要落盘 fsync 的持久化写入（尤其 Turso MVCC 并发写）。
+   - **adaptive-db 可能占优**：阶段 2/3 中 Default-DBA 未覆盖的漂移谓词在**收敛之后**的查询 P99；相对 Full-Index 的写入吞吐与写放大；索引内存 ≤ 数据本体 20% 的硬封顶与冷索引自动回收。
+   - 以上是待验证的假设，不是预设结论；实测不符时按实测写，并分析原因。
+9. **环境缺失 Turso 时**：按 #2 的自动检测与安装说明安装 `pyturso`；确实无法安装时，报告必须明确标注“Turso 未运行”及原因，不得用 SQLite 结果代替 Turso，也不得据此宣称对 Turso 的结论。
 
 ## 2. 总体架构：下稳上活
 
@@ -156,7 +180,7 @@ Delta 与新写入：Delta 冻结成 Segment 后，其索引状态从“无”�
 
 执行面维护一个**路由函数** `route-query`，查询入口调用它。控制面根据当前热点谓词与索引状态生成特化版本：
 
-- **高频复合谓词内联**：例如阶段 2 的 `(tenant_id = ? AND status = ?)`，生成一个专用函数，直接按 Segment 的局部 Hash/倒排求交，避免通用谓词解释。
+- **高频复合谓词内联**：例如阶段 2 的 `(tenant_id = ? AND status = ? AND tag = ?)`，生成一个专用函数，直接按 Segment 的局部 Hash/倒排求交，避免通用谓词解释。
 - **按 Segment 索引状态分发**：对每个 Segment，特化代码直接走“该 Segment 当前拥有的最佳结构”（局部索引 / 裂变区间 / ZoneMap + 扫描），减少通用分发中的层层判断。
 - **增量编译**：只重新编译路由函数及其依赖，不全量重编译。
 - **`mutate:rebind`**：把 `route-query` 重绑到新生成的特化函数；之后的查询立即走新路径。
@@ -170,57 +194,90 @@ Delta 与新写入：Delta 冻结成 Segment 后，其索引状态从“无”�
 - **频率限制**：重绑有最小间隔，避免频繁编译造成抖动。
 - **权限**：包若使用 `mutate:rebind`，需要在 `aura.toml` 的 `[package] capabilities` 中声明 `mutate`，并以 `aura pkg lint` 校验。
 
-## 5. SQLite 4 阶段漂移负载基准规范
+## 5. 漂移负载基准规范：多租户 SaaS 订单 / 可观测事件表
 
 ### 5.1 数据集
+
+业务背景：多租户 SaaS 平台的订单与可观测事件表，每个租户持续写入订单状态流转与业务事件。
 
 ```sql
 CREATE TABLE events (
   id        INTEGER PRIMARY KEY,
   ts        INTEGER NOT NULL,   -- 单调递增的毫秒时间戳
-  tenant_id INTEGER NOT NULL,   -- 1..1000，Zipf 倾斜
-  status    INTEGER NOT NULL,   -- 0..4
-  amount    INTEGER NOT NULL,   -- 0..100000
-  tag       TEXT    NOT NULL    -- 20 个取值之一
+  tenant_id INTEGER NOT NULL,   -- 1..1000，Zipf 倾斜（s = 1.1），少数大租户贡献大部分流量
+  status    INTEGER NOT NULL,   -- 0..4：created / paid / failed / refunded / cancelled，分布约 55% / 30% / 8% / 4% / 3%
+  amount    INTEGER NOT NULL,   -- 0..100000（分），对数正态形状，少量高金额长尾
+  tag       TEXT    NOT NULL    -- 20 个取值之一（渠道 / 事件类型），Zipf 倾斜
 );
+```
+
+Default-DBA 索引：
+
+```sql
+CREATE INDEX idx_ts        ON events(ts);
+CREATE INDEX idx_tenant_ts ON events(tenant_id, ts);
+```
+
+Full-Index 在此基础上追加：
+
+```sql
+CREATE INDEX idx_tenant_status_tag ON events(tenant_id, status, tag);
+CREATE INDEX idx_ts_amount         ON events(ts, amount);
+CREATE INDEX idx_tag_status        ON events(tag, status);
+CREATE INDEX idx_status_amount     ON events(status, amount);
 ```
 
 - **冒烟规模**：100K 行（约 2 个满 Segment），用于测试与快速回归。
 - **完整基准规模**：2M 行（约 31 个满 Segment）。
-- 固定随机种子；生成脚本输出同一份数据文件供三方加载。
-- 运行期间持续插入新行（保持 `ts` 递增），三方插入速率相同。
+- 固定随机种子；生成脚本输出同一份数据文件供所有配置加载。
+- 运行期间持续插入新行（保持 `ts` 递增，`tenant_id` 等分布与初始数据一致），同一阶段内各配置写入速率相同。
 
-### 5.2 4 阶段漂移负载
+### 5.2 真实可信的 4 阶段漂移负载
 
-整个过程不重启、不停写。每个阶段固定时长或固定操作数。
+整个过程不重启、不停写。每个阶段固定时长（完整规模默认每阶段 60 秒，冒烟 15 秒，可配置）。查询参数中的租户按 Zipf 抽样（大租户被查得更多）。
 
-| 阶段 | 负载 | 查询示例 | 热点 |
-|---|---|---|---|
-| 1 | 写密集 + 主键点查 | `INSERT ...`；`SELECT * FROM events WHERE id = ?` | 主键 |
-| 2 | 突然切到 `(tenant_id, status)` 高频过滤 | `SELECT COUNT(*) FROM events WHERE tenant_id = ? AND status = ?` | 全表均匀 |
-| 3 | `(ts, amount)` 范围聚合 | `SELECT SUM(amount) FROM events WHERE ts BETWEEN ? AND ? AND amount > ?` | 80% 查询集中在最近 10% 的热 Segment |
-| 4 | 新字段组合 + 持续并发写入 | `SELECT id FROM events WHERE tag = ? AND status = ?`；`SELECT COUNT(*) FROM events WHERE status = ? AND amount BETWEEN ? AND ?` | 混合 |
+| 阶段 | 业务故事 | 查询（读写混合） | 热点与选择率 | 主要检验 |
+|---|---|---|---|---|
+| **1. Day-1 常规业务期** | 上线后的日常：订单持续写入，用户查看订单详情，运营看板查看租户时间线 | 写入 ~30%；`SELECT * FROM events WHERE id = ?`（~35%）；`SELECT * FROM events WHERE tenant_id = ? AND ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT 50`（~35%，时间窗为最近 1 小时到 1 天） | 租户 Zipf；Default-DBA 的主键与 `(tenant_id, ts)` 已覆盖 | adaptive-db 在常规期**不拖后腿**；如实对比已有索引下 SQLite / Turso 的优势。另跑一个并发写子场景（4 个写连接），Turso 以 MVCC + `BEGIN CONCURRENT` 参与 |
+| **2. 突发故障排查 / 大促运维期** | 支付失败告警触发，运维按“某租户 + 失败状态 + 某渠道”追查最近事件 | 写入 ~20%；`SELECT id, ts, amount FROM events WHERE tenant_id = ? AND status = ? AND tag = ? AND ts >= ? ORDER BY ts DESC LIMIT 100`（~80%） | 80% 查询集中在**最近 15% 的热 Segment**；`status = failed` 约 8%，单个 `tag` 约 5–15%，组合后在单租户内选择率通常 < 2% | Default-DBA 只能用 `(tenant_id, ts)` 定位租户时间段后逐行过滤；adaptive-db 能否只在热 Segment 上自动长出局部索引并收敛 |
+| **3. 风控 / 财务临时报表期** | 风控或财务临时拉高金额订单报表，按状态汇总 | 写入 ~25%（持续新数据写入）；`SELECT status, COUNT(*), SUM(amount) FROM events WHERE ts BETWEEN ? AND ? AND amount >= ? AND status IN (?, ?) GROUP BY status`（~75%） | 时间窗覆盖最近 15%–50% 数据；`amount >= P95` 约 5% 选择率；阶段 2 的查询降到 ~5% | 阶段 2 的冷索引是否自动回收、索引内存是否始终 ≤ 20%、新谓词的局部索引是否自动收敛；Default-DBA 可用 `(ts)` 做范围扫描后过滤 |
+| **4. 常态回漂 + 并发写冲击** | 故障与报表结束，业务回到常态，同时出现写入高峰（大促下单） | 4 个并发写连接，写入 ~50%；阶段 1 的点查与租户时间线 ~30%；`SELECT id FROM events WHERE tag = ? AND status = ? LIMIT 100` ~10%；`SELECT COUNT(*) FROM events WHERE status = ? AND amount BETWEEN ? AND ?` ~10% | 混合；新旧维度同时出现 | 滞回防抖（阶段 1 索引不应被反复建删）、写放大控制、索引内存封顶；与 Turso MVCC 并发写对照 |
 
-读写比例、各阶段时长、并发写入者数量都作为基准配置写入结果文件。
+阶段之间的切换时刻记录为时间戳，用于计算收敛窗口。读写比例、各阶段时长、并发写入者数量都作为基准配置写入结果文件。
 
 ### 5.3 采集指标
 
-- 写入吞吐（ops/s），按阶段统计；
-- 查询延迟 P50 / P99，按阶段、按秒级时间桶统计（用于画收敛曲线）；
+- 写入吞吐（ops/s）与写放大（磁盘写入字节 / 逻辑写入字节），按阶段统计；并发写阶段另记冲突重试次数（Turso MVCC）；
+- 查询延迟 P50 / P95 / P99，按阶段、按查询模板、按秒级时间桶统计（用于画收敛曲线）；
 - 峰值内存与稳态内存（进程 RSS），以及索引内存占数据本体的比例；
-- 磁盘占用（数据库文件 + WAL）；
-- **收敛时间**：从阶段切换时刻起，到该阶段查询 P99 连续若干秒低于目标阈值（例如 SQLite-Full-Index 同阶段 P99 的 1.5 倍）为止的时间；
+- 磁盘占用（数据库文件 + WAL / 日志）；
+- **收敛时间 / 冷启动窗口**：从阶段切换时刻起，到 adaptive-db 该阶段查询 P99 连续 5 秒不高于 Default-DBA 同阶段 P99 为止的时间；同时单独报告收敛前窗口内 adaptive-db 的 P99；
 - 结果正确性：每阶段抽样校验和；
 - 自适应决策日志：构建、推广、回收、重绑、回退事件的时间线；
-- 环境信息：机器、CPU、内存、Aura 版本与 commit、SQLite 版本、SQLite PRAGMA 配置。
+- 各静态引擎每个查询模板的 `EXPLAIN QUERY PLAN`；
+- 环境信息：机器、CPU、内存、Aura 版本与 commit、SQLite 版本、Turso 版本（`turso_version()` 与 `pyturso` 版本）、各方 PRAGMA 配置。
 
-### 5.4 SQLite 公平配置
+### 5.4 SQLite 与 Turso 公平配置
 
-- `PRAGMA journal_mode=WAL;`
-- `PRAGMA synchronous=NORMAL;`
-- 记录 `page_size`、`cache_size`、`temp_store`、`mmap_size`；三方报告中写明。
+- SQLite 与 Turso WAL 档：`PRAGMA journal_mode=WAL;`、`PRAGMA synchronous=NORMAL;`
+- Turso MVCC 档（并发写阶段）：`PRAGMA journal_mode='mvcc';`、`PRAGMA synchronous=NORMAL;`，写事务使用 `BEGIN CONCURRENT`，冲突时回滚重试。
+- 记录 `page_size`、`cache_size`、`temp_store`、`mmap_size`；所有配置在报告中写明。
+- 加载完成后执行一次 `ANALYZE`。
 - 使用预编译语句（prepared statements），避免把 SQL 解析开销算进对比。
-- 写入使用批量事务（固定批大小），三方相同。
+- 写入使用批量事务（固定批大小），各方相同；并发写阶段各方写连接数相同。
+- Turso 安装：`pip install pyturso`（或 `uv add pyturso`），基准脚本启动时自动检测 `import turso`，缺失时给出安装提示（见 #2）。
+
+### 5.5 报告必须包含的输赢边界
+
+`docs/benchmark.md` 必须包含一张“输赢边界”表，逐阶段列出 7 个配置（外加 Turso MVCC 档）的写入吞吐、查询 P50/P95/P99、收敛窗口 P99、索引/磁盘占用，并明确写出：
+
+- 哪些阶段、哪些指标上 SQLite 或 Turso 领先；
+- 哪些阶段、哪些指标上 adaptive-db 领先；
+- 收敛窗口的长度与窗口内代价；
+- 相对 Full-Index 的写入吞吐与写放大差异；
+- adaptive-db 索引内存占数据本体比例随时间的曲线及是否始终 ≤ 20%。
+
+结论不得只引用 PK-Only 作为对手来宣称胜利。
 
 ## 6. 模块目录规划
 
@@ -251,7 +308,8 @@ adaptive-db/
 ├── bench/
 │   ├── gen_data.py        # 固定种子数据生成
 │   ├── workload.py        # 4 阶段漂移负载定义
-│   ├── sqlite_baseline.py # SQLite-PK-only / SQLite-Full-Index
+│   ├── sqlite_baseline.py # SQLite 三档：Default-DBA / Full-Index / PK-Only
+│   ├── turso_baseline.py  # Turso 三档 + 并发写阶段 MVCC / BEGIN CONCURRENT 档
 │   ├── adaptive_runner.*  # adaptive-db 驱动
 │   └── report.py          # JSON/CSV → 对比报告与曲线
 └── tests/
@@ -273,7 +331,7 @@ aura pkg lint      # capabilities 声明与实际使用一致
 
 此外各阶段需要：
 
-- **差分正确性**：随机生成插入与查询序列，adaptive-db 的每个查询结果与“全扫描参考实现”以及 SQLite 的结果逐项比对；开启/关闭任意索引组合都必须得到相同结果。
+- **差分正确性**：随机生成插入与查询序列，adaptive-db 的每个查询结果与“全扫描参考实现”以及 SQLite、Turso 的结果逐项比对；开启/关闭任意索引组合都必须得到相同结果。
 - **并发与发布**：后台构建索引期间持续写入与查询，结果不错、不丢、不重复；目录与索引发布前后读者视图一致。
 - **预算**：任何时刻索引内存 ≤ 配置预算；超预算场景必须触发回收。
 - **滞回**：构造抖动负载，索引建删次数不超过上限。
@@ -283,7 +341,7 @@ aura pkg lint      # capabilities 声明与实际使用一致
 
 ## 8. 风险与开放问题
 
-- **纯 Aura 实现的扫描性能**：列扫描在 Aura 解释/JIT 下的常数因子可能高于 SQLite 的 C 实现。MVP 关注的是“负载漂移后的自适应收敛”和相对变化，报告中需同时给出绝对数值；若常数因子成为主要瓶颈，再评估原生扩展（native package），但不作为首要路线。
+- **纯 Aura 实现的扫描性能**：列扫描在 Aura 解释/JIT 下的常数因子可能高于 SQLite 的 C 实现与 Turso 的 Rust 实现。MVP 关注的是“负载漂移后的自适应收敛”和相对变化，报告中需同时给出绝对数值；若常数因子成为主要瓶颈，再评估原生扩展（native package），但不作为首要路线。
 - **持久化范围**：MVP 先保证快照持久化与重启恢复，崩溃一致性（WAL）可以作为后续迭代。
 - **更新与删除**：MVP 以追加 + 墓碑处理，合并（compaction）策略后续再定。
 - **多列复合索引**：先支持单列局部索引 + 结果求交，再评估复合局部索引。
