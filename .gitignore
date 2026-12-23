@@ -1,0 +1,15 @@
+out/
+dist/
+aura.lock.local
+/.aura/
+/vendor/
+/data/
+/bench/results/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.bin
+*~
+.DS_Store
+__pycache__/

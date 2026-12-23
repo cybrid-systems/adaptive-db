@@ -1,0 +1,6 @@
+; adaptive-db/greet — the package's one module. Consumers write
+;   (require "adaptive-db/greet" all:)
+(export greet)
+
+(define (greet who)
+  (string-append "hello, " who))
