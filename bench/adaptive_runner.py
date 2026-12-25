@@ -1,35 +1,388 @@
 #!/usr/bin/env python3
-"""adaptive-db driver interface for the shared 4-phase drift benchmark framework.
-Full adaptive-db end-to-end execution is wired in W1/W2 (#3-#6).
-"""
+"""adaptive-db benchmark driver for the shared 4-phase multi-tenant drift framework."""
 import argparse
 import json
 import os
 import subprocess
 import sys
+import threading
+import time
+from typing import Any
+
+from engines import BaseSQLEngine, detect_aura_version
+from gen_data import generate_dataset
+from workload import run_benchmark
+
+
+def _proc_rss_mb(pid: int) -> tuple[float, float]:
+    """Return (VmRSS_MB, VmHWM_MB) for a given PID."""
+    cur_mb = 0.0
+    hwm_mb = 0.0
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    cur_mb = int(line.split()[1]) / 1024.0
+                elif line.startswith("VmHWM:"):
+                    hwm_mb = int(line.split()[1]) / 1024.0
+    except Exception:
+        pass
+    return round(cur_mb, 2), round(hwm_mb, 2)
+
+
+class AdaptiveDBEngine(BaseSQLEngine):
+    engine_name = "adaptive-db"
+
+    def __init__(
+        self,
+        db_path: str,
+        adaptive: bool = True,
+        budget_ratio: float = 0.20,
+        window_size: int = 20,
+    ):
+        self.db_path = db_path
+        self.profile = "adaptive" if adaptive else "no-adaptive"
+        self.journal_mode = "in-memory+snapshot"
+        self.conflict_retries = 0
+        self.adaptive = adaptive
+        self.budget_ratio = budget_ratio
+        self.window_size = window_size
+        self.proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+        self._peak_child_rss = 0.0
+        self._peak_index_ratio = 0.0
+        self._phase_ratios: list[dict[str, Any]] = []
+        self._repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.pragmas = {
+            "adaptive": adaptive,
+            "index_budget_ratio": budget_ratio,
+            "observer_window_size": window_size,
+            "segment_rows": 65536,
+            "storage_mode": "immutable-segment+delta+zonemap",
+        }
+
+    def _send(self, line: str) -> None:
+        assert self.proc is not None and self.proc.stdin is not None
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+
+    def _readline(self) -> str:
+        assert self.proc is not None and self.proc.stdout is not None
+        ln = self.proc.stdout.readline()
+        if not ln:
+            err = self.proc.stderr.read() if self.proc.stderr else ""
+            raise RuntimeError(f"adaptive_server exited unexpectedly: {err}")
+        return ln.rstrip("\r\n")
+
+    def setup(self) -> None:
+        env = os.environ.copy()
+        aura_bin = "/home/box/.aura/current/bin/aura"
+        if not os.path.exists(aura_bin):
+            aura_bin = "aura"
+        server_path = os.path.join(self._repo_root, "bench", "adaptive_server.aura")
+        self.proc = subprocess.Popen(
+            [aura_bin, "--quiet", server_path],
+            cwd=self._repo_root,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+        self._send(f"OPEN\t{1 if self.adaptive else 0}\t{self.budget_ratio}\t{self.window_size}\t{self.db_path}")
+        resp = self._readline()
+        if not resp.startswith("OK"):
+            raise RuntimeError(f"OPEN failed: {resp}")
+
+    def _format_batch_sexp(self, rows: list[tuple]) -> str:
+        ids = " ".join(str(r[0]) for r in rows)
+        tss = " ".join(str(r[1]) for r in rows)
+        tens = " ".join(str(r[2]) for r in rows)
+        stats = " ".join(str(r[3]) for r in rows)
+        amts = " ".join(str(r[4]) for r in rows)
+        tags = " ".join(f'"{r[5]}"' for r in rows)
+        return f"(#({ids}) #({tss}) #({tens}) #({stats}) #({amts}) #({tags}))"
+
+    def load(self, rows: list[tuple]) -> None:
+        chunk_size = 65536
+        for i in range(0, len(rows), chunk_size):
+            self.insert_batch(rows[i : i + chunk_size])
+        with self._lock:
+            self._send("FREEZE")
+            resp = self._readline()
+            if not resp.startswith("OK"):
+                raise RuntimeError(f"FREEZE failed: {resp}")
+        self._sample_rss()
+
+
+
+    def _sample_rss(self) -> float:
+        if self.proc is None:
+            return 0.0
+        cur, hwm = _proc_rss_mb(self.proc.pid)
+        if hwm > self._peak_child_rss:
+            self._peak_child_rss = hwm
+        if cur > self._peak_child_rss:
+            self._peak_child_rss = cur
+        return cur
+
+    def extra_rss_mb(self) -> float:
+        return self._sample_rss()
+
+    def extra_peak_rss_mb(self) -> float:
+        self._sample_rss()
+        return round(self._peak_child_rss, 2)
+
+    def query(self, template: str, params: tuple) -> list[tuple]:
+        with self._lock:
+            if template == "q1_pk":
+                self._send(f"Q1_PK\t{params[0]}")
+                hdr = self._readline().split("\t")
+                n = int(hdr[1])
+                out = []
+                for _ in range(n):
+                    p = self._readline().split("\t")
+                    out.append((int(p[0]), int(p[1]), int(p[2]), int(p[3]), int(p[4]), p[5]))
+                return out
+            if template == "q1_tenant_ts":
+                self._send(f"Q1_TENANT_TS\t{params[0]}\t{params[1]}\t{params[2]}")
+                hdr = self._readline().split("\t")
+                n = int(hdr[1])
+                out = []
+                for _ in range(n):
+                    p = self._readline().split("\t")
+                    out.append((int(p[0]), int(p[1]), int(p[2]), int(p[3]), int(p[4]), p[5]))
+                return out
+            if template == "q2_incident":
+                self._send(f"Q2_INCIDENT\t{params[0]}\t{params[1]}\t{params[2]}\t{params[3]}")
+                hdr = self._readline().split("\t")
+                n = int(hdr[1])
+                out = []
+                for _ in range(n):
+                    p = self._readline().split("\t")
+                    out.append((int(p[0]), int(p[1]), int(p[2])))
+                return out
+            if template == "q3_risk_agg":
+                self._send(f"Q3_RISK_AGG\t{params[0]}\t{params[1]}\t{params[2]}\t{params[3]}\t{params[4]}")
+                hdr = self._readline().split("\t")
+                n = int(hdr[1])
+                out = []
+                for _ in range(n):
+                    p = self._readline().split("\t")
+                    out.append((int(p[0]), int(p[1]), int(p[2])))
+                return out
+            if template == "q4_tag_status":
+                self._send(f"Q4_TAG_STATUS\t{params[0]}\t{params[1]}")
+                hdr = self._readline().split("\t")
+                n = int(hdr[1])
+                out = []
+                for _ in range(n):
+                    out.append((int(self._readline()),))
+                return out
+            if template == "q4_status_amt":
+                self._send(f"Q4_STATUS_AMT\t{params[0]}\t{params[1]}\t{params[2]}")
+                hdr = self._readline().split("\t")
+                n = int(hdr[1])
+                out = []
+                for _ in range(n):
+                    out.append((int(self._readline()),))
+                return out
+            raise ValueError(f"Unknown template: {template}")
+
+    def insert_batch(self, rows: list[tuple]) -> int:
+        if not rows:
+            return 0
+        payload = self._format_batch_sexp(rows)
+        with self._lock:
+            assert self.proc is not None and self.proc.stdin is not None
+            self.proc.stdin.write("INSERT_BATCH_SEXP\n" + payload + "\n")
+            self.proc.stdin.flush()
+            resp = self._readline()
+            if not resp.startswith("OK"):
+                raise RuntimeError(f"INSERT_BATCH_SEXP failed: {resp}")
+        return 0
+
+    def concurrent_insert_workers(self, writer_batches: list[list[list[tuple]]]) -> dict[str, Any]:
+        """Run concurrent Python writer threads against adaptive-db's delta append path."""
+        t0 = time.perf_counter()
+        total_rows = 0
+        errors = []
+
+        def worker(batches: list[list[tuple]]):
+            nonlocal total_rows
+            try:
+                for b in batches:
+                    self.insert_batch(b)
+                    total_rows += len(b)
+            except Exception as e:
+                errors.append(str(e))
+
+        threads = [threading.Thread(target=worker, args=(wb,)) for wb in writer_batches]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        elapsed = max(1e-6, time.perf_counter() - t0)
+        return {
+            "writers": len(writer_batches),
+            "rows_inserted": total_rows,
+            "elapsed_sec": round(elapsed, 4),
+            "write_ops_per_sec": round(total_rows / elapsed, 2),
+            "conflict_retries": 0,
+            "errors": errors,
+        }
+
+    def phase_telemetry(self) -> dict[str, Any]:
+        with self._lock:
+            self._send("STATS")
+            parts = self._readline().split("\t")
+        idx_b = int(parts[1])
+        data_b = max(1, int(parts[2]))
+        ratio = round(idx_b / data_b, 4)
+        if ratio > self._peak_index_ratio:
+            self._peak_index_ratio = ratio
+        t = {
+            "index_memory_bytes": idx_b,
+            "data_memory_bytes": data_b,
+            "index_mem_ratio": ratio,
+            "rebind_count": int(parts[3]),
+            "active_sig": parts[4],
+            "rows_scanned": int(parts[5]),
+            "index_hits": int(parts[6]),
+            "zonemap_excludes": int(parts[7]),
+            "decision_log_len": int(parts[8]),
+            "segments": int(parts[9]),
+            "delta_rows": int(parts[10]),
+        }
+        self._phase_ratios.append(t)
+        self._sample_rss()
+        return t
+
+    def final_adaptive_report(self) -> dict[str, Any]:
+        with self._lock:
+            self._send("LOGS")
+            dhdr = self._readline().split("\t")
+            dlen = int(dhdr[1])
+            dlog = []
+            for _ in range(dlen):
+                p = self._readline().split("\t")
+                dlog.append({
+                    "win": int(p[0]),
+                    "action": p[1],
+                    "detail": p[2],
+                    "index_bytes": int(p[3]),
+                    "budget_bytes": int(p[4]),
+                })
+            rhdr = self._readline().split("\t")
+            rlen = int(rhdr[1])
+            rlog = []
+            for _ in range(rlen):
+                p = self._readline().split("\t")
+                rlog.append({"sig": p[0], "status": p[1], "reason": p[2] if len(p) > 2 else ""})
+            chdr = self._readline().split("\t")
+            clen = int(chdr[1])
+            churn = {}
+            for _ in range(clen):
+                p = self._readline().split("\t")
+                churn[p[0]] = int(p[1])
+        return {
+            "peak_index_mem_ratio": self._peak_index_ratio,
+            "budget_ratio_cap": self.budget_ratio,
+            "budget_ok": self._peak_index_ratio <= self.budget_ratio + 1e-6,
+            "decision_log": dlog,
+            "rebind_log": rlog,
+            "churn_counts": churn,
+        }
+
+    def explain_plans(self) -> dict[str, list[str]]:
+        return {
+            "q1_pk": ["ZoneMap(id) + O(log N) binary search on id-ordered Segment/Delta"],
+            "q1_tenant_ts": ["ZoneMap(ts) + adaptive local hash index on tenant_id (when hot)"],
+            "q2_incident": ["ZoneMap(ts) + adaptive local hash(tenant_id)/inverted(status,tag) + mutate:rebind"],
+            "q3_risk_agg": ["ZoneMap(ts) + Database Cracking on amount + mutate:rebind"],
+            "q4_tag_status": ["Adaptive local inverted(tag,status) + mutate:rebind"],
+            "q4_status_amt": ["Adaptive local inverted(status) + Database Cracking on amount + mutate:rebind"],
+        }
+
+    def disk_bytes(self) -> int:
+        # In-memory columnar engine; logical data footprint reported separately in adaptive_telemetry
+        return 0
+
+    def version_info(self) -> dict[str, Any]:
+        return {
+            "engine": "adaptive-db",
+            "aura_version": detect_aura_version(),
+            "adaptive": self.adaptive,
+            "budget_ratio": self.budget_ratio,
+        }
+
+    def close(self) -> None:
+        if self.proc is not None:
+            try:
+                self._send("QUIT")
+                self.proc.wait(timeout=5)
+            except Exception:
+                self.proc.kill()
+            self.proc = None
 
 
 def main():
-    ap = argparse.ArgumentParser(description="adaptive-db benchmark driver")
+    ap = argparse.ArgumentParser(description="Run adaptive-db 4-phase drift benchmark")
     ap.add_argument("--scale", choices=["smoke", "full"], default="smoke")
+    ap.add_argument("--adaptive", choices=["on", "off"], default="on")
+    ap.add_argument("--budget-ratio", type=float, default=0.20)
+    ap.add_argument("--window-size", type=int, default=20)
+    ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--phase-secs", type=float, default=None)
+    ap.add_argument("--data", default=None)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--no-ref-verify", action="store_true")
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
-    aura_ver = subprocess.check_output(["aura", "--version"], text=True).strip()
-    stub = {
-        "config_id": "adaptive-db",
-        "status": "interface-ready",
-        "aura_version": aura_ver,
-        "scale": args.scale,
-        "seed": args.seed,
-        "note": "Full adaptive-db 4-phase driver integrates local indexes (W1-1), mutate:rebind (W1-2), and cracking/GC (W2-1).",
-    }
-    out_file = os.path.join(args.out, "adaptive_db_status.json")
-    with open(out_file, "w", encoding="utf-8") as f:
-        json.dump(stub, f, indent=2)
-    print(json.dumps(stub, indent=2))
+    data_dir = args.data or os.path.join(args.out, "data")
+    if not os.path.exists(os.path.join(data_dir, "meta.json")):
+        generate_dataset(args.scale, args.seed, data_dir)
+
+    adaptive_on = args.adaptive == "on"
+    cfg_id = "adaptive-db" if adaptive_on else "adaptive-db-off"
+
+    for run_idx in range(1, args.repeat + 1):
+        snap_path = os.path.join(args.out, f"adaptive_{args.adaptive}_r{run_idx}.snap")
+        engine = AdaptiveDBEngine(
+            db_path=snap_path,
+            adaptive=adaptive_on,
+            budget_ratio=args.budget_ratio,
+            window_size=args.window_size,
+        )
+        res = run_benchmark(
+            engine=engine,
+            data_dir=data_dir,
+            scale=args.scale,
+            seed=args.seed,
+            phase_secs=args.phase_secs,
+            verify_ref=not args.no_ref_verify,
+        )
+        res["run_index"] = run_idx
+        res["config_id"] = cfg_id
+        out_file = os.path.join(args.out, f"adaptive_{args.adaptive}_r{run_idx}.json")
+        with open(out_file, "w", encoding="utf-8") as f:
+            json.dump(res, f, indent=2)
+        if not res["checksums"]["all_ok"]:
+            print(f"ERROR: checksum mismatch in {out_file}", file=sys.stderr)
+            sys.exit(2)
+        ar = res.get("adaptive_report", {})
+        print(
+            f"OK {out_file} load={res['load_sec']}s "
+            f"p1_p99={res['phases']['phase1']['overall_p99_ms']}ms "
+            f"p2_p99={res['phases']['phase2']['overall_p99_ms']}ms "
+            f"p3_p99={res['phases']['phase3']['overall_p99_ms']}ms "
+            f"p4_p99={res['phases']['phase4']['overall_p99_ms']}ms "
+            f"peak_idx_ratio={ar.get('peak_index_mem_ratio', 0)*100:.2f}% "
+            f"rss={res['peak_rss_mb']}MB"
+        )
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 ; db.aura — public adaptive-db API
 ; (require "db" all:)
 
-(export db-open db-insert db-query db-query-generic db-query-indexed-fast
+(export db-open db-insert db-insert-cols! db-insert-batch-cols! db-query db-query-generic db-query-indexed-fast
         db-snapshot db-close
         db-scan-all db-scan-all-pred db-stats db-catalog
         db-row-count db-freeze-delta!
@@ -155,6 +155,38 @@
           (builder-enqueue! b seg (car spec) (cdr spec)))
         (loop (cdr ks)))))
   db)
+
+(define (db-insert-cols! db id ts tenant status amount tag)
+  (define delta (hash-ref db "_delta"))
+  (when (>= (vector-ref delta 0) SEGMENT-ROWS)
+    (db-freeze-delta! db)
+    (set! delta (hash-ref db "_delta")))
+  (define idx (delta-append-cols! delta id ts tenant status amount tag))
+  (define cnts (hash-ref db "_counts"))
+  (vector-set! cnts 3 (+ (vector-ref cnts 3) 1))
+  (when (>= (+ idx 1) SEGMENT-ROWS)
+    (db-freeze-delta! db))
+  #t)
+
+(define (db-insert-batch-cols! db ids tss tens stats amts tags)
+  (define total (vector-length ids))
+  (define cnts (hash-ref db "_counts"))
+  (let loop ((pos 0))
+    (when (< pos total)
+      (define delta (hash-ref db "_delta"))
+      (define cur (vector-ref delta 0))
+      (when (>= cur SEGMENT-ROWS)
+        (db-freeze-delta! db)
+        (set! delta (hash-ref db "_delta"))
+        (set! cur 0))
+      (define room (- SEGMENT-ROWS cur))
+      (define end (min total (+ pos room)))
+      (define new-n (delta-append-batch-cols! delta ids tss tens stats amts tags pos end))
+      (vector-set! cnts 3 (+ (vector-ref cnts 3) (- end pos)))
+      (when (>= new-n SEGMENT-ROWS)
+        (db-freeze-delta! db))
+      (loop end)))
+  #t)
 
 (define (db-insert db row)
   (when (hash-ref db "closed")

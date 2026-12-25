@@ -194,7 +194,10 @@ def run_benchmark(
 
     t_load0 = time.perf_counter()
     engine.setup()
-    engine.load(base_rows)
+    if hasattr(engine, "load_csv"):
+        engine.load_csv(meta["events_path"])
+    else:
+        engine.load(base_rows)
     load_sec = round(time.perf_counter() - t_load0, 4)
 
     explain_plans = engine.explain_plans()
@@ -313,9 +316,11 @@ def run_benchmark(
             "overall_p99_ms": percentile(all_lats, 99),
             "templates": tmpl_stats,
             "buckets_p99_ms": bucket_p99,
-            "rss_mb": current_rss_mb(),
+            "rss_mb": round(current_rss_mb() + (engine.extra_rss_mb() if hasattr(engine, "extra_rss_mb") else 0.0), 2),
             "disk_bytes": engine.disk_bytes(),
         }
+        if hasattr(engine, "phase_telemetry"):
+            res["adaptive_telemetry"] = engine.phase_telemetry()
         if concurrent_res is not None:
             res["concurrent_write_subscenario"] = concurrent_res
         return res
@@ -362,9 +367,11 @@ def run_benchmark(
         "explain_plans": explain_plans,
         "checksums": checksums,
         "phases": phases,
-        "peak_rss_mb": peak_rss_mb(),
+        "peak_rss_mb": round(peak_rss_mb() + (engine.extra_peak_rss_mb() if hasattr(engine, "extra_peak_rss_mb") else 0.0), 2),
         "final_disk_bytes": engine.disk_bytes(),
         "total_conflict_retries": engine.conflict_retries,
     }
+    if hasattr(engine, "final_adaptive_report"):
+        result["adaptive_report"] = engine.final_adaptive_report()
     engine.close()
     return result
