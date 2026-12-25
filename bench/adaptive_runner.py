@@ -104,6 +104,14 @@ class AdaptiveDBEngine(BaseSQLEngine):
         tags = " ".join(f'"{r[5]}"' for r in rows)
         return f"(#({ids}) #({tss}) #({tens}) #({stats}) #({amts}) #({tags}))"
 
+    def load_csv(self, csv_path: str) -> None:
+        with self._lock:
+            self._send(f"LOAD\t{csv_path}")
+            resp = self._readline()
+            if not resp.startswith("OK"):
+                raise RuntimeError(f"LOAD failed: {resp}")
+        self._sample_rss()
+
     def load(self, rows: list[tuple]) -> None:
         chunk_size = 65536
         for i in range(0, len(rows), chunk_size):
@@ -193,15 +201,15 @@ class AdaptiveDBEngine(BaseSQLEngine):
     def insert_batch(self, rows: list[tuple]) -> int:
         if not rows:
             return 0
-        payload = self._format_batch_sexp(rows)
+        payload = "\n".join(f"{r[0]},{r[1]},{r[2]},{r[3]},{r[4]},{r[5]}" for r in rows)
         with self._lock:
             assert self.proc is not None and self.proc.stdin is not None
-            self.proc.stdin.write("INSERT_BATCH_SEXP\n" + payload + "\n")
+            self.proc.stdin.write(f"INSERT_CSV\t{len(rows)}\n{payload}\n")
             self.proc.stdin.flush()
             resp = self._readline()
             if not resp.startswith("OK"):
-                raise RuntimeError(f"INSERT_BATCH_SEXP failed: {resp}")
-        return 0
+                raise RuntimeError(f"INSERT_CSV failed: {resp}")
+        return len(rows)
 
     def concurrent_insert_workers(self, writer_batches: list[list[list[tuple]]]) -> dict[str, Any]:
         """Run concurrent Python writer threads against adaptive-db's delta append path."""
@@ -348,3 +356,42 @@ def main():
 
     adaptive_on = args.adaptive == "on"
     cfg_id = "adaptive-db" if adaptive_on else "adaptive-db-off"
+
+    for run_idx in range(1, args.repeat + 1):
+        snap_path = os.path.join(args.out, f"adaptive_{args.adaptive}_r{run_idx}.snap")
+        engine = AdaptiveDBEngine(
+            db_path=snap_path,
+            adaptive=adaptive_on,
+            budget_ratio=args.budget_ratio,
+            window_size=args.window_size,
+        )
+        res = run_benchmark(
+            engine=engine,
+            data_dir=data_dir,
+            scale=args.scale,
+            seed=args.seed,
+            phase_secs=args.phase_secs,
+            verify_ref=not args.no_ref_verify,
+        )
+        res["run_index"] = run_idx
+        res["config_id"] = cfg_id
+        out_file = os.path.join(args.out, f"adaptive_{args.adaptive}_r{run_idx}.json")
+        with open(out_file, "w", encoding="utf-8") as f:
+            json.dump(res, f, indent=2)
+        if not res["checksums"]["all_ok"]:
+            print(f"ERROR: checksum mismatch in {out_file}", file=sys.stderr)
+            sys.exit(2)
+        ar = res.get("adaptive_report", {})
+        print(
+            f"OK {out_file} load={res['load_sec']}s "
+            f"p1_p99={res['phases']['phase1']['overall_p99_ms']}ms "
+            f"p2_p99={res['phases']['phase2']['overall_p99_ms']}ms "
+            f"p3_p99={res['phases']['phase3']['overall_p99_ms']}ms "
+            f"p4_p99={res['phases']['phase4']['overall_p99_ms']}ms "
+            f"peak_idx_ratio={ar.get('peak_index_mem_ratio', 0)*100:.2f}% "
+            f"rss={res['peak_rss_mb']}MB"
+        )
+
+
+if __name__ == "__main__":
+    main()

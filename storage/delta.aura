@@ -1,14 +1,15 @@
 ; storage/delta.aura — mutable columnar append buffer + PK hash
 ; (require "storage/delta" all:)
 
-(export delta-new delta-len delta-capacity
-        delta-append! delta-append-cols! delta-append-batch-cols! delta-row-ref delta-find-pk
+(export delta-new delta-len delta-capacity delta-native-handle delta-reset-after-freeze!
+        delta-append! delta-append-cols! delta-append-batch-cols! delta-append-csv! delta-row-ref delta-find-pk
         delta-freeze-columns delta-checksum
         delta-scan delta-count delta-agg-status delta-clear!
         row-matches? tag->code tag->code?)
 
 (require "storage/schema" all:)
 (require "index/zonemap" all:)
+(require "native/native" all:)
 
 (define TAG-CODE-MAP
   (let ((h (make-hash)))
@@ -38,29 +39,61 @@
 ;; 10: last-ts
 ;; 11: id-ordered
 ;; 12: last-id
+(define (delta-col->idx col)
+  (cond ((string=? col "id") COL-ID)
+        ((string=? col "ts") COL-TS)
+        ((string=? col "tenant_id") COL-TENANT)
+        ((string=? col "status") COL-STATUS)
+        ((string=? col "amount") COL-AMOUNT)
+        ((string=? col "tag") COL-TAG)
+        (else #f)))
+
 (define (delta-new)
-  (vector 0
-          (make-vector SEGMENT-ROWS 0)
-          (make-vector SEGMENT-ROWS 0)
-          (make-vector SEGMENT-ROWS 0)
-          (make-vector SEGMENT-ROWS 0)
-          (make-vector SEGMENT-ROWS 0)
-          (make-vector SEGMENT-ROWS "")
-          #f
-          0
-          #t
-          -9223372036854775808
-          #t
-          -9223372036854775808))
+  (if (adb-native-enabled?)
+      (vector 0 #f #f #f #f #f #f #f 0 #t -9223372036854775808 #t -9223372036854775808
+              (adb-delta-new SEGMENT-ROWS))
+      (vector 0
+              (make-vector SEGMENT-ROWS 0)
+              (make-vector SEGMENT-ROWS 0)
+              (make-vector SEGMENT-ROWS 0)
+              (make-vector SEGMENT-ROWS 0)
+              (make-vector SEGMENT-ROWS 0)
+              (make-vector SEGMENT-ROWS "")
+              #f
+              0
+              #t
+              -9223372036854775808
+              #t
+              -9223372036854775808
+              #f)))
+
+(define (delta-native-handle d) (vector-ref d 13))
+
+(define (delta-reset-after-freeze! d)
+  (vector-set! d 0 0)
+  (vector-set! d 8 0)
+  (vector-set! d 9 #t)
+  (vector-set! d 10 -9223372036854775808)
+  (vector-set! d 11 #t)
+  (vector-set! d 12 -9223372036854775808)
+  d)
 
 (define (delta-len d) (vector-ref d 0))
 (define (delta-capacity d) SEGMENT-ROWS)
 (define (delta-checksum d) (vector-ref d 8))
 
 (define (delta-append-cols! d id ts tenant status amount tag)
-  (let ((n (vector-ref d 0)))
+  (let ((n (vector-ref d 0))
+        (dh (vector-ref d 13)))
     (when (>= n SEGMENT-ROWS)
       (error "delta-append-cols!: full; freeze first"))
+    (if dh
+        (begin
+          (adb-delta-push! dh id ts tenant status amount tag)
+          (vector-set! d 8 (+ (vector-ref d 8) id))
+          (vector-set! d 0 (+ n 1))
+          n)
+        (begin
     (vector-set! (vector-ref d 1) n id)
     (vector-set! (vector-ref d 2) n ts)
     (vector-set! (vector-ref d 3) n tenant)
@@ -85,7 +118,18 @@
       (vector-set! d 9 #f))
     (vector-set! d 10 ts)
     (vector-set! d 0 (+ n 1))
-    n))
+    n))))
+
+(define (delta-append-csv! d csv-str)
+  (define dh (vector-ref d 13))
+  (if dh
+      (let ((added (adb-delta-push-csv! dh csv-str)))
+        (when (> added 0)
+          (define meta (adb-seg-meta dh))
+          (vector-set! d 0 (vector-ref meta 0))
+          (vector-set! d 8 (vector-ref meta 1)))
+        added)
+      0))
 
 ;; Fast monotonic check for a batch slice [start, end)
 (define (batch-monotonic-ids? ids-in start end prev-id)
@@ -121,6 +165,17 @@
 
 ;; Append rows [start, end) from columnar vectors into delta d (caller ensures room <= SEGMENT-ROWS).
 (define (delta-append-batch-cols! d ids-in tss-in tens-in stats-in amts-in tags-in start end)
+  (if (vector-ref d 13)
+      (let ((dh (vector-ref d 13)))
+        (let loop ((k start))
+          (when (< k end)
+            (define id (vector-ref ids-in k))
+            (adb-delta-push! dh id (vector-ref tss-in k) (vector-ref tens-in k)
+                             (vector-ref stats-in k) (vector-ref amts-in k) (vector-ref tags-in k))
+            (vector-set! d 8 (+ (vector-ref d 8) id))
+            (vector-set! d 0 (+ (vector-ref d 0) 1))
+            (loop (+ k 1))))
+        (vector-ref d 0))
   (if (and (vector-ref d 11)
            (batch-monotonic-ids? ids-in start end (vector-ref d 12)))
       (let* ((n0 (vector-ref d 0))
@@ -152,10 +207,11 @@
                                   (vector-ref stats-in k)
                                   (vector-ref amts-in k)
                                   (vector-ref tags-in k))
-              (loop (+ k 1)))))))
+              (loop (+ k 1))))))))
 
 (define (delta-append! d row)
   (let* ((n (vector-ref d 0))
+         (dh (vector-ref d 13))
          (id (car row))
          (r1 (cdr row))
          (ts (car r1))
@@ -164,6 +220,13 @@
          (r4 (cdr r3)))
     (when (>= n SEGMENT-ROWS)
       (error "delta-append!: full; freeze first"))
+    (if dh
+        (begin
+          (adb-delta-push! dh id ts (car r2) (car r3) (car r4) (car (cdr r4)))
+          (vector-set! d 8 (+ (vector-ref d 8) id))
+          (vector-set! d 0 (+ n 1))
+          n)
+        (begin
     (vector-set! (vector-ref d 1) n id)
     (vector-set! (vector-ref d 2) n ts)
     (vector-set! (vector-ref d 3) n (car r2))
@@ -188,15 +251,18 @@
       (vector-set! d 9 #f))
     (vector-set! d 10 ts)
     (vector-set! d 0 (+ n 1))
-    n))
+    n))))
 
 (define (delta-row-ref d i)
-  (list (vector-ref (vector-ref d 1) i)
-        (vector-ref (vector-ref d 2) i)
-        (vector-ref (vector-ref d 3) i)
-        (vector-ref (vector-ref d 4) i)
-        (vector-ref (vector-ref d 5) i)
-        (vector-ref (vector-ref d 6) i)))
+  (let ((dh (vector-ref d 13)))
+    (if dh
+        (adb-seg-row-ref dh i)
+        (list (vector-ref (vector-ref d 1) i)
+              (vector-ref (vector-ref d 2) i)
+              (vector-ref (vector-ref d 3) i)
+              (vector-ref (vector-ref d 4) i)
+              (vector-ref (vector-ref d 5) i)
+              (vector-ref (vector-ref d 6) i)))))
 
 (define (bsearch-id ids n target)
   (let loop ((lo 0) (hi (- n 1)))
@@ -209,12 +275,21 @@
                 (else (loop lo (- mid 1))))))))
 
 (define (delta-find-pk d id)
-  (if (vector-ref d 11)
-      (bsearch-id (vector-ref d 1) (vector-ref d 0) id)
-      (let ((pk (vector-ref d 7)))
-        (if pk (hash-ref pk id #f) #f))))
+  (let ((dh (vector-ref d 13)))
+    (if dh
+        (adb-seg-find-pk dh id)
+        (if (vector-ref d 11)
+            (bsearch-id (vector-ref d 1) (vector-ref d 0) id)
+            (let ((pk (vector-ref d 7)))
+              (if pk (hash-ref pk id #f) #f))))))
 
 (define (delta-clear! d)
+  (let ((dh (vector-ref d 13)))
+    (if dh
+        (begin
+          (adb-delta-clear! dh)
+          (delta-reset-after-freeze! d))
+        (begin
   (vector-set! d 0 0)
   (vector-set! d 1 (make-vector SEGMENT-ROWS 0))
   (vector-set! d 2 (make-vector SEGMENT-ROWS 0))
@@ -228,7 +303,7 @@
   (vector-set! d 10 -9223372036854775808)
   (vector-set! d 11 #t)
   (vector-set! d 12 -9223372036854775808)
-  d)
+  d))))
 
 (define (vec-slice src n)
   (if (= n (vector-length src))
@@ -382,11 +457,92 @@
               (loop (+ mid 1) hi-i)
               (loop lo-i mid))))))
 
+(define (delta-scan-native dh n pred visit)
+  (cond
+    ((or (not pred) (eq? pred 'true) (not (pair? pred)))
+     (adb-seg-scan-all dh visit))
+    ((eq? (car pred) 'eq)
+     (let* ((ci (delta-col->idx (car (cdr pred))))
+            (v (car (cdr (cdr pred)))))
+       (if ci
+           (adb-seg-scan-eq dh ci (if (integer? v) v 0) (if (string? v) v "") visit)
+           (adb-seg-scan-all dh (lambda (r) (when (row-matches? r pred) (visit r)))))))
+    ((eq? (car pred) 'range)
+     (let ((ci (delta-col->idx (car (cdr pred)))))
+       (if ci
+           (adb-seg-scan-range dh ci (car (cdr (cdr pred))) (car (cdr (cdr (cdr pred)))) visit)
+           (adb-seg-scan-all dh (lambda (r) (when (row-matches? r pred) (visit r)))))))
+    ((eq? (car pred) 'ge)
+     (let ((ci (delta-col->idx (car (cdr pred)))))
+       (if ci
+           (adb-seg-scan-ge dh ci (car (cdr (cdr pred))) visit)
+           (adb-seg-scan-all dh (lambda (r) (when (row-matches? r pred) (visit r)))))))
+    ((eq? (car pred) 'le)
+     (let ((ci (delta-col->idx (car (cdr pred)))))
+       (if ci
+           (adb-seg-scan-le dh ci (car (cdr (cdr pred))) visit)
+           (adb-seg-scan-all dh (lambda (r) (when (row-matches? r pred) (visit r)))))))
+    ((and (eq? (car pred) 'and) (= (length (cdr pred)) 2))
+     (let ((p1 (car (cdr pred)))
+           (p2 (car (cdr (cdr pred)))))
+       (cond
+         ((and (pair? p1) (eq? (car p1) 'eq) (pair? p2) (eq? (car p2) 'eq))
+          (let ((c1 (delta-col->idx (car (cdr p1)))) (v1 (car (cdr (cdr p1))))
+                (c2 (delta-col->idx (car (cdr p2)))) (v2 (car (cdr (cdr p2)))))
+            (if (and c1 c2)
+                (adb-seg-scan-and2-eq-eq dh c1 (if (integer? v1) v1 0) (if (string? v1) v1 "")
+                                         c2 (if (integer? v2) v2 0) (if (string? v2) v2 "") visit)
+                (adb-seg-scan-all dh (lambda (r) (when (row-matches? r pred) (visit r)))))))
+         ((and (pair? p1) (eq? (car p1) 'eq) (pair? p2) (eq? (car p2) 'range))
+          (let ((c1 (delta-col->idx (car (cdr p1)))) (v1 (car (cdr (cdr p1))))
+                (c2 (delta-col->idx (car (cdr p2)))))
+            (if (and c1 c2)
+                (adb-seg-scan-and2-eq-range dh c1 (if (integer? v1) v1 0) (if (string? v1) v1 "")
+                                            c2 (car (cdr (cdr p2))) (car (cdr (cdr (cdr p2)))) visit)
+                (adb-seg-scan-all dh (lambda (r) (when (row-matches? r pred) (visit r)))))))
+         ((and (pair? p1) (eq? (car p1) 'range) (pair? p2) (eq? (car p2) 'ge))
+          (let ((c1 (delta-col->idx (car (cdr p1))))
+                (c2 (delta-col->idx (car (cdr p2)))))
+            (if (and c1 c2)
+                (adb-seg-scan-and2-range-ge dh c1 (car (cdr (cdr p1))) (car (cdr (cdr (cdr p1))))
+                                            c2 (car (cdr (cdr p2))) visit)
+                (adb-seg-scan-all dh (lambda (r) (when (row-matches? r pred) (visit r)))))))
+         ((and (pair? p1) (eq? (car p1) 'eq) (pair? p2) (eq? (car p2) 'ge))
+          (let ((c1 (delta-col->idx (car (cdr p1)))) (v1 (car (cdr (cdr p1))))
+                (c2 (delta-col->idx (car (cdr p2)))))
+            (if (and c1 c2)
+                (adb-seg-scan-and2-eq-ge dh c1 (if (integer? v1) v1 0) (if (string? v1) v1 "")
+                                         c2 (car (cdr (cdr p2))) visit)
+                (adb-seg-scan-all dh (lambda (r) (when (row-matches? r pred) (visit r)))))))
+         (else
+          (adb-seg-scan-all dh (lambda (r) (when (row-matches? r pred) (visit r))))))))
+    ((and (eq? (car pred) 'and) (= (length (cdr pred)) 4))
+     (let* ((ps (cdr pred))
+            (p1 (car ps)) (p2 (car (cdr ps)))
+            (p3 (car (cdr (cdr ps)))) (p4 (car (cdr (cdr (cdr ps))))))
+       (if (and (pair? p1) (eq? (car p1) 'eq)
+                (pair? p2) (eq? (car p2) 'eq)
+                (pair? p3) (eq? (car p3) 'eq)
+                (pair? p4) (eq? (car p4) 'ge))
+           (let ((c1 (delta-col->idx (car (cdr p1)))) (v1 (car (cdr (cdr p1))))
+                 (c2 (delta-col->idx (car (cdr p2)))) (v2 (car (cdr (cdr p2))))
+                 (c3 (delta-col->idx (car (cdr p3)))) (v3 (car (cdr (cdr p3))))
+                 (c4 (delta-col->idx (car (cdr p4)))) (lo4 (car (cdr (cdr p4)))))
+             (if (and c1 c2 c3 c4 (integer? v1) (integer? v2) (string? v3))
+                 (adb-seg-scan-and4 dh c1 v1 c2 v2 c3 v3 c4 lo4 visit)
+                 (adb-seg-scan-all dh (lambda (r) (when (row-matches? r pred) (visit r))))))
+           (adb-seg-scan-all dh (lambda (r) (when (row-matches? r pred) (visit r)))))))
+    (else
+     (adb-seg-scan-all dh (lambda (r) (when (row-matches? r pred) (visit r)))))))
+
 (define (delta-scan d pred visit)
   (define n (vector-ref d 0))
   (if (= n 0)
       0
-      (cond
+      (let ((dh (vector-ref d 13)))
+        (if dh
+            (delta-scan-native dh n pred visit)
+            (cond
         ((not (pair? pred))
          (let ((ids (vector-ref d 1)) (tss (vector-ref d 2))
                (tens (vector-ref d 3)) (stats (vector-ref d 4))
@@ -408,7 +564,7 @@
         ((and (eq? (car pred) 'and) (= (length (cdr pred)) 2))
          (delta-scan-and2 d n (car (cdr pred)) (car (cdr (cdr pred))) visit))
         (else
-         (delta-scan-generic d n pred visit)))))
+         (delta-scan-generic d n pred visit)))))))
 
 (define (delta-scan-generic d n pred visit)
   (let ((ids (vector-ref d 1)) (tss (vector-ref d 2))
@@ -545,15 +701,42 @@
   (define n (vector-ref d 0))
   (if (= n 0)
       (cons 0 0)
-      (let ((c 0))
-        (define sc (delta-scan d pred (lambda (r) (set! c (+ c 1)))))
-        (cons c sc))))
+      (let ((dh (vector-ref d 13)))
+        (cond
+          ((and dh (pair? pred) (eq? (car pred) 'eq))
+           (let ((ci (delta-col->idx (car (cdr pred))))
+                 (v (car (cdr (cdr pred)))))
+             (if ci
+                 (adb-seg-count-eq dh ci (if (integer? v) v 0) (if (string? v) v ""))
+                 (let ((c 0)) (define sc (delta-scan d pred (lambda (r) (set! c (+ c 1))))) (cons c sc)))))
+          ((and dh (pair? pred) (eq? (car pred) 'range))
+           (let ((ci (delta-col->idx (car (cdr pred)))))
+             (if ci
+                 (adb-seg-count-range dh ci (car (cdr (cdr pred))) (car (cdr (cdr (cdr pred)))))
+                 (let ((c 0)) (define sc (delta-scan d pred (lambda (r) (set! c (+ c 1))))) (cons c sc)))))
+          ((and dh (pair? pred) (eq? (car pred) 'and) (= (length (cdr pred)) 2)
+                (pair? (car (cdr pred))) (eq? (car (car (cdr pred))) 'eq)
+                (pair? (car (cdr (cdr pred)))) (eq? (car (car (cdr (cdr pred)))) 'range))
+           (let* ((p1 (car (cdr pred))) (p2 (car (cdr (cdr pred))))
+                  (c1 (delta-col->idx (car (cdr p1)))) (v1 (car (cdr (cdr p1))))
+                  (c2 (delta-col->idx (car (cdr p2)))))
+             (if (and c1 c2)
+                 (adb-seg-count-and2-eq-range dh c1 (if (integer? v1) v1 0) (if (string? v1) v1 "")
+                                              c2 (car (cdr (cdr p2))) (car (cdr (cdr (cdr p2)))))
+                 (let ((c 0)) (define sc (delta-scan d pred (lambda (r) (set! c (+ c 1))))) (cons c sc)))))
+          (else
+           (let ((c 0))
+             (define sc (delta-scan d pred (lambda (r) (set! c (+ c 1)))))
+             (cons c sc)))))))
 
 (define (delta-agg-status d ts-lo ts-hi amt-lo s1 s2)
   (define n (vector-ref d 0))
   (if (= n 0)
       (vector 0 0 0 0 0)
-      (let* ((tss (vector-ref d 2))
+      (let ((dh (vector-ref d 13)))
+        (if dh
+            (adb-seg-agg-status dh ts-lo ts-hi amt-lo s1 s2)
+            (let* ((tss (vector-ref d 2))
              (amts (vector-ref d 5))
              (stats (vector-ref d 4))
              (i0 (if (vector-ref d 9) (delta-ts-lb tss n ts-lo) 0))
@@ -569,4 +752,4 @@
                         ((= st s1) (loop (+ i 1) (+ c1 1) (+ sum1 a) c2 sum2))
                         ((= st s2) (loop (+ i 1) c1 sum1 (+ c2 1) (+ sum2 a)))
                         (else (loop (+ i 1) c1 sum1 c2 sum2))))
-                    (loop (+ i 1) c1 sum1 c2 sum2))))))))
+                    (loop (+ i 1) c1 sum1 c2 sum2))))))))))

@@ -13,7 +13,24 @@
         adb-seg-scan-and2-range-ge adb-seg-scan-and2-eq-ge
         adb-seg-scan-and4
         adb-seg-count-eq adb-seg-count-range adb-seg-count-and2-eq-range
-        adb-seg-agg-status)
+        adb-seg-agg-status
+        adb-hidx-build adb-hidx-bytes adb-hidx-free!
+        adb-hidx-lookup-eq adb-hidx-lookup-eq-vec
+        adb-hidx-lookup-eq-range adb-hidx-count-eq-range
+        adb-hidx-intersect2 adb-hidx-intersect2-vec adb-hidx-filter-eq-eq adb-hidx-filter-eq-ge adb-hidx-filter-and4
+        adb-crack-new adb-crack-bytes adb-crack-bounds-count adb-crack-free!
+        adb-crack-range-vec adb-crack-ge-vec adb-crack-le-vec
+        adb-ord-build adb-ord-bytes adb-ord-free! adb-ord-range-vec
+        adb-set-scan-limit! adb-set-tsv-mode! adb-tsv-take-chunks! adb-tsv-take-count! adb-res-slice! adb-res-format-tsv
+        adb-delta-new adb-delta-push! adb-delta-push-csv! adb-delta-clear! adb-delta-freeze!
+        adb-cat-new adb-cat-set-delta! adb-cat-add-seg!
+        adb-cat-set-hidx! adb-cat-drop-hidx! adb-cat-set-crack! adb-cat-drop-crack!
+        adb-cat-stat-at
+        adb-cat-query-pk adb-cat-query-tenant-ts adb-cat-query-incident
+        adb-cat-agg-status adb-cat-query-tag-status adb-cat-count-status-amt
+        adb-cat-config! adb-cat-should-decide? adb-cat-take-cum-stat!
+        adb-cat-take-win-top! adb-cat-last-win-cnt adb-cat-win-hot-sid
+        adb-cat-sample-arg adb-cat-sample-tag adb-cat-exec-line)
 
 (require "std/fs" all:)
 
@@ -53,6 +70,64 @@
 (define *f-cnt-and2-er* #f)
 (define *f-agg-status* #f)
 (define *f-agg-out-at* #f)
+(define *f-hidx-build* #f)
+(define *f-hidx-free* #f)
+(define *f-hidx-bytes* #f)
+(define *f-hidx-eq* #f)
+(define *f-hidx-eq-range* #f)
+(define *f-hidx-cnt-eq-range* #f)
+(define *f-hidx-intersect2* #f)
+(define *f-hidx-flt-ee* #f)
+(define *f-hidx-flt-eg* #f)
+(define *f-hidx-flt-and4* #f)
+(define *f-res-slice* #f)
+(define *f-res-fmt-tsv* #f)
+(define *scan-limit* #f)
+(define *scan-from-tail* 0)
+(define *tsv-mode* #f)
+(define *tsv-fmt* 0)
+(define *tsv-chunks* '())
+(define *tsv-count* 0)
+(define *f-crack-new* #f)
+(define *f-crack-free* #f)
+(define *f-crack-bytes* #f)
+(define *f-crack-bounds* #f)
+(define *f-crack-range* #f)
+(define *f-crack-ge* #f)
+(define *f-crack-le* #f)
+(define *f-ord-build* #f)
+(define *f-ord-free* #f)
+(define *f-ord-bytes* #f)
+(define *f-ord-range* #f)
+(define *f-delta-new* #f)
+(define *f-delta-push* #f)
+(define *f-delta-push-csv* #f)
+(define *f-delta-clear* #f)
+(define *f-delta-freeze* #f)
+(define *f-cat-new* #f)
+(define *f-cat-free* #f)
+(define *f-cat-set-delta* #f)
+(define *f-cat-add-seg* #f)
+(define *f-cat-set-hidx* #f)
+(define *f-cat-drop-hidx* #f)
+(define *f-cat-set-crack* #f)
+(define *f-cat-drop-crack* #f)
+(define *f-cat-stat-at* #f)
+(define *f-cat-q-pk* #f)
+(define *f-cat-q-ten-ts* #f)
+(define *f-cat-q-inc* #f)
+(define *f-cat-agg* #f)
+(define *f-cat-q-tag-st* #f)
+(define *f-cat-cnt-st-amt* #f)
+(define *f-cat-config* #f)
+(define *f-cat-should-decide* #f)
+(define *f-cat-take-cum* #f)
+(define *f-cat-take-win* #f)
+(define *f-cat-last-wcnt* #f)
+(define *f-cat-win-hsid* #f)
+(define *f-cat-samp-arg* #f)
+(define *f-cat-samp-tag* #f)
+(define *f-cat-exec-line* #f)
 
 (define (default-ext-path)
   (let ((e (getenv "ADB_NATIVE_EXT")))
@@ -107,6 +182,58 @@
                           (set! *f-cnt-and2-er* (c-func lib "adb_c_seg_count_and2_eq_range" "(Handle:adb-seg Int Int String Int Int Int) -> Int"))
                           (set! *f-agg-status* (c-func lib "adb_c_seg_agg_status" "(Handle:adb-seg Int Int Int Int Int) -> Int"))
                           (set! *f-agg-out-at* (c-func lib "adb_c_agg_out_at" "(Int) -> Int"))
+                          (set! *f-hidx-build* (c-func lib "adb_c_hidx_build" "(Handle:adb-seg Int) -> Opaque"))
+                          (set! *f-hidx-free* (c-func lib "adb_c_hidx_free" "(Opaque) -> Void"))
+                          (set! *f-hidx-bytes* (c-func lib "adb_c_hidx_bytes" "(Handle:adb-hidx) -> Int"))
+                          (set! *f-hidx-eq* (c-func lib "adb_c_hidx_lookup_eq" "(Handle:adb-hidx Handle:adb-seg Int String) -> Int"))
+                          (set! *f-hidx-eq-range* (c-func lib "adb_c_hidx_lookup_eq_range" "(Handle:adb-hidx Handle:adb-seg Int String Int Int Int) -> Int"))
+                          (set! *f-hidx-cnt-eq-range* (c-func lib "adb_c_hidx_count_eq_range" "(Handle:adb-hidx Handle:adb-seg Int String Int Int Int) -> Int"))
+                          (set! *f-hidx-intersect2* (c-func lib "adb_c_hidx_intersect2" "(Handle:adb-hidx Handle:adb-hidx Handle:adb-seg Int String Int String) -> Int"))
+                          (set! *f-hidx-flt-ee* (c-func lib "adb_c_hidx_filter_eq_eq" "(Handle:adb-hidx Handle:adb-seg Int String Int Int String) -> Int"))
+                          (set! *f-hidx-flt-eg* (c-func lib "adb_c_hidx_filter_eq_ge" "(Handle:adb-hidx Handle:adb-seg Int String Int Int) -> Int"))
+                          (set! *f-hidx-flt-and4* (c-func lib "adb_c_hidx_filter_and4" "(Handle:adb-hidx Handle:adb-seg Int Int Int Int Int String Int Int) -> Int"))
+                          (set! *f-res-slice* (c-func lib "adb_c_res_slice" "(Int Int) -> Int"))
+                          (set! *f-res-fmt-tsv* (c-func lib "adb_c_res_format_tsv" "(Handle:adb-seg Int) -> String"))
+                          (set! *f-crack-new* (c-func lib "adb_c_crack_new" "(Handle:adb-seg Int) -> Opaque"))
+                          (set! *f-crack-free* (c-func lib "adb_c_crack_free" "(Opaque) -> Void"))
+                          (set! *f-crack-bytes* (c-func lib "adb_c_crack_bytes" "(Handle:adb-crack) -> Int"))
+                          (set! *f-crack-bounds* (c-func lib "adb_c_crack_bounds_count" "(Handle:adb-crack) -> Int"))
+                          (set! *f-crack-range* (c-func lib "adb_c_crack_range" "(Handle:adb-crack Handle:adb-seg Int Int) -> Int"))
+                          (set! *f-crack-ge* (c-func lib "adb_c_crack_ge" "(Handle:adb-crack Handle:adb-seg Int) -> Int"))
+                          (set! *f-crack-le* (c-func lib "adb_c_crack_le" "(Handle:adb-crack Handle:adb-seg Int) -> Int"))
+                          (set! *f-ord-build* (c-func lib "adb_c_ord_build" "(Handle:adb-seg Int) -> Opaque"))
+                          (set! *f-ord-free* (c-func lib "adb_c_ord_free" "(Opaque) -> Void"))
+                          (set! *f-ord-bytes* (c-func lib "adb_c_ord_bytes" "(Handle:adb-ord) -> Int"))
+                          (set! *f-ord-range* (c-func lib "adb_c_ord_range" "(Handle:adb-ord Handle:adb-seg Int Int) -> Int"))
+                          (set! *f-delta-new* (c-func lib "adb_c_delta_new" "(Int) -> Opaque"))
+                          (set! *f-delta-push* (c-func lib "adb_c_delta_push" "(Handle:adb-seg Int Int Int Int Int String) -> Int"))
+                          (set! *f-delta-push-csv* (c-func lib "adb_c_delta_push_csv" "(Handle:adb-seg String) -> Int"))
+                          (set! *f-delta-clear* (c-func lib "adb_c_delta_clear" "(Handle:adb-seg) -> Void"))
+                          (set! *f-delta-freeze* (c-func lib "adb_c_delta_freeze" "(Handle:adb-seg Int) -> Opaque"))
+                          (set! *f-cat-new* (c-func lib "adb_c_cat_new" "() -> Opaque"))
+                          (set! *f-cat-free* (c-func lib "adb_c_cat_free" "(Opaque) -> Void"))
+                          (set! *f-cat-set-delta* (c-func lib "adb_c_cat_set_delta" "(Handle:adb-cat Handle:adb-seg) -> Void"))
+                          (set! *f-cat-add-seg* (c-func lib "adb_c_cat_add_seg" "(Handle:adb-cat Int Handle:adb-seg) -> Void"))
+                          (set! *f-cat-set-hidx* (c-func lib "adb_c_cat_set_hidx" "(Handle:adb-cat Int Int Handle:adb-hidx) -> Void"))
+                          (set! *f-cat-drop-hidx* (c-func lib "adb_c_cat_drop_hidx" "(Handle:adb-cat Int Int) -> Void"))
+                          (set! *f-cat-set-crack* (c-func lib "adb_c_cat_set_crack" "(Handle:adb-cat Int Int Handle:adb-crack) -> Void"))
+                          (set! *f-cat-drop-crack* (c-func lib "adb_c_cat_drop_crack" "(Handle:adb-cat Int Int) -> Void"))
+                          (set! *f-cat-stat-at* (c-func lib "adb_c_cat_stat_at" "(Handle:adb-cat Int) -> Int"))
+                          (set! *f-cat-q-pk* (c-func lib "adb_c_cat_query_pk" "(Handle:adb-cat Int) -> String"))
+                          (set! *f-cat-q-ten-ts* (c-func lib "adb_c_cat_query_tenant_ts" "(Handle:adb-cat Int Int Int Int) -> String"))
+                          (set! *f-cat-q-inc* (c-func lib "adb_c_cat_query_incident" "(Handle:adb-cat Int Int String Int Int) -> String"))
+                          (set! *f-cat-agg* (c-func lib "adb_c_cat_agg_status" "(Handle:adb-cat Int Int Int Int Int) -> Int"))
+                          (set! *f-cat-q-tag-st* (c-func lib "adb_c_cat_query_tag_status" "(Handle:adb-cat String Int Int) -> String"))
+                          (set! *f-cat-cnt-st-amt* (c-func lib "adb_c_cat_count_status_amt" "(Handle:adb-cat Int Int Int) -> Int"))
+                          (set! *f-cat-config* (c-func lib "adb_c_cat_config" "(Handle:adb-cat Int Int) -> Void"))
+                          (set! *f-cat-should-decide* (c-func lib "adb_c_cat_should_decide" "(Handle:adb-cat) -> Int"))
+                          (set! *f-cat-take-cum* (c-func lib "adb_c_cat_take_cum_stat" "(Handle:adb-cat Int) -> Int"))
+                          (set! *f-cat-take-win* (c-func lib "adb_c_cat_take_win_top_tpl" "(Handle:adb-cat) -> Int"))
+                          (set! *f-cat-last-wcnt* (c-func lib "adb_c_cat_last_win_cnt" "() -> Int"))
+                          (set! *f-cat-win-hsid* (c-func lib "adb_c_cat_win_hot_sid" "(Handle:adb-cat) -> Int"))
+                          (set! *f-cat-samp-arg* (c-func lib "adb_c_cat_sample_arg" "(Handle:adb-cat Int) -> Int"))
+                          (set! *f-cat-samp-tag* (c-func lib "adb_c_cat_sample_tag" "(Handle:adb-cat) -> String"))
+                          (set! *f-cat-exec-line* (c-func lib "adb_c_cat_exec_line" "(Handle:adb-cat String) -> String"))
                           (set! *adb-native-ok* #t)
                           #t)
                         (begin (set! *adb-native-ok* #f) #f))))
@@ -185,17 +312,49 @@
           (loop (+ i 1)))))
   v)
 
+(define (adb-set-scan-limit! lim from-tail?)
+  (set! *scan-limit* lim)
+  (set! *scan-from-tail* (if from-tail? 1 0)))
+
+(define (adb-res-slice! lim from-tail?)
+  (*f-res-slice* lim (if from-tail? 1 0)))
+
+(define (adb-res-format-tsv h mode)
+  (*f-res-fmt-tsv* h mode))
+
+(define (adb-set-tsv-mode! on? fmt)
+  (set! *tsv-mode* on?)
+  (set! *tsv-fmt* fmt)
+  (when on?
+    (set! *tsv-chunks* '())
+    (set! *tsv-count* 0)))
+
+(define (adb-tsv-take-chunks!)
+  (define out (reverse *tsv-chunks*))
+  (set! *tsv-chunks* '())
+  out)
+
+(define (adb-tsv-take-count!)
+  (define c *tsv-count*)
+  (set! *tsv-count* 0)
+  c)
+
 (define (visit-scan-res h cnt visit)
-  (let loop ((k 0))
-    (when (< k cnt)
-      (define idx (*f-res-idx-at* k))
-      (visit (list (*f-col-i64* h 0 idx)
-                   (*f-col-i64* h 1 idx)
-                   (*f-col-i64* h 2 idx)
-                   (*f-col-i64* h 3 idx)
-                   (*f-col-i64* h 4 idx)
-                   (*f-row-tag* h idx)))
-      (loop (+ k 1))))
+  (define eff-cnt (if *scan-limit* (*f-res-slice* *scan-limit* *scan-from-tail*) cnt))
+  (if *tsv-mode*
+      (when (> eff-cnt 0)
+        (set! *tsv-chunks* (cons (*f-res-fmt-tsv* h *tsv-fmt*) *tsv-chunks*))
+        (set! *tsv-count* (+ *tsv-count* eff-cnt)))
+      (let loop ((k 0))
+        (when (< k eff-cnt)
+          (define idx (*f-res-idx-at* k))
+          (visit (list (*f-col-i64* h 0 idx)
+                       (*f-col-i64* h 1 idx)
+                       (*f-col-i64* h 2 idx)
+                       (*f-col-i64* h 3 idx)
+                       (*f-col-i64* h 4 idx)
+                       (*f-row-tag* h idx)))
+          (loop (+ k 1)))))
   (*f-last-scanned*))
 
 (define (adb-seg-scan-all h visit)
@@ -247,3 +406,120 @@
           (*f-agg-out-at* 2)
           (*f-agg-out-at* 3)
           (*f-agg-out-at* 4)))
+
+;; --- v2-3 Native Index wrappers ---
+
+(define (res->idx-vec cnt)
+  (define out (make-vector cnt 0))
+  (let loop ((k 0))
+    (when (< k cnt)
+      (vector-set! out k (*f-res-idx-at* k))
+      (loop (+ k 1))))
+  out)
+
+(define (adb-hidx-build seg-h col-idx)
+  (*c-handle* (*f-hidx-build* seg-h col-idx) *f-hidx-free* "adb-hidx"))
+
+(define (adb-hidx-bytes h) (*f-hidx-bytes* h))
+(define (adb-hidx-free! h) (*c-close!* h))
+
+(define (adb-hidx-lookup-eq h seg-h val-int val-str visit)
+  (visit-scan-res seg-h (*f-hidx-eq* h seg-h val-int val-str) visit))
+
+(define (adb-hidx-lookup-eq-vec h seg-h val-int val-str)
+  (res->idx-vec (*f-hidx-eq* h seg-h val-int val-str)))
+
+(define (adb-hidx-lookup-eq-range h seg-h val-int val-str rcol lo hi visit)
+  (visit-scan-res seg-h (*f-hidx-eq-range* h seg-h val-int val-str rcol lo hi) visit))
+
+(define (adb-hidx-count-eq-range h seg-h val-int val-str rcol lo hi)
+  (define c (*f-hidx-cnt-eq-range* h seg-h val-int val-str rcol lo hi))
+  (cons c (*f-last-scanned*)))
+
+(define (adb-hidx-intersect2 h1 h2 seg-h v1 s1 v2 s2 visit)
+  (visit-scan-res seg-h (*f-hidx-intersect2* h1 h2 seg-h v1 s1 v2 s2) visit))
+
+(define (adb-hidx-intersect2-vec h1 h2 seg-h v1 s1 v2 s2)
+  (res->idx-vec (*f-hidx-intersect2* h1 h2 seg-h v1 s1 v2 s2)))
+
+(define (adb-crack-new seg-h col-idx)
+  (*c-handle* (*f-crack-new* seg-h col-idx) *f-crack-free* "adb-crack"))
+
+(define (adb-crack-bytes h) (*f-crack-bytes* h))
+(define (adb-crack-bounds-count h) (*f-crack-bounds* h))
+(define (adb-crack-free! h) (*c-close!* h))
+
+(define (adb-crack-range-vec h seg-h lo hi)
+  (define cnt (*f-crack-range* h seg-h lo hi))
+  (list (res->idx-vec cnt) (*f-last-scanned*)))
+
+(define (adb-crack-ge-vec h seg-h lo)
+  (define cnt (*f-crack-ge* h seg-h lo))
+  (list (res->idx-vec cnt) (*f-last-scanned*)))
+
+(define (adb-crack-le-vec h seg-h hi)
+  (define cnt (*f-crack-le* h seg-h hi))
+  (list (res->idx-vec cnt) (*f-last-scanned*)))
+
+(define (adb-ord-build seg-h col-idx)
+  (*c-handle* (*f-ord-build* seg-h col-idx) *f-ord-free* "adb-ord"))
+
+(define (adb-ord-bytes h) (*f-ord-bytes* h))
+(define (adb-ord-free! h) (*c-close!* h))
+
+(define (adb-ord-range-vec h seg-h lo hi)
+  (define cnt (*f-ord-range* h seg-h lo hi))
+  (list (res->idx-vec cnt) (*f-last-scanned*)))
+
+(define (adb-hidx-filter-eq-eq h seg-h v1 s1 c2 v2 s2 visit)
+  (visit-scan-res seg-h (*f-hidx-flt-ee* h seg-h v1 s1 c2 v2 s2) visit))
+
+(define (adb-hidx-filter-eq-ge h seg-h v1 s1 c2 lo2 visit)
+  (visit-scan-res seg-h (*f-hidx-flt-eg* h seg-h v1 s1 c2 lo2) visit))
+
+(define (adb-hidx-filter-and4 h seg-h c1 v1 c2 v2 c3 s3 c4 lo4 visit)
+  (visit-scan-res seg-h (*f-hidx-flt-and4* h seg-h c1 v1 c2 v2 c3 s3 c4 lo4) visit))
+
+;; --- Native Mutable Delta wrappers ---
+(define (adb-delta-new cap)
+  (wrap-seg-ptr (*f-delta-new* cap)))
+
+(define (adb-delta-push! h id ts tenant status amount tag)
+  (*f-delta-push* h id ts tenant status amount tag))
+
+(define (adb-delta-push-csv! h csv-str)
+  (*f-delta-push-csv* h csv-str))
+
+(define (adb-delta-clear! h)
+  (*f-delta-clear* h))
+
+(define (adb-delta-freeze! h next-cap)
+  (wrap-seg-ptr (*f-delta-freeze* h next-cap)))
+
+;; --- Native Catalog Fast-Path Router wrappers ---
+(define (adb-cat-new) (*c-handle* (*f-cat-new*) *f-cat-free* "adb-cat"))
+(define (adb-cat-set-delta! ch dh) (*f-cat-set-delta* ch dh))
+(define (adb-cat-add-seg! ch sid sh) (*f-cat-add-seg* ch sid sh))
+(define (adb-cat-set-hidx! ch sid ci hh) (*f-cat-set-hidx* ch sid ci hh))
+(define (adb-cat-drop-hidx! ch sid ci) (*f-cat-drop-hidx* ch sid ci))
+(define (adb-cat-set-crack! ch sid ci kh) (*f-cat-set-crack* ch sid ci kh))
+(define (adb-cat-drop-crack! ch sid ci) (*f-cat-drop-crack* ch sid ci))
+(define (adb-cat-stat-at ch i) (*f-cat-stat-at* ch i))
+(define (adb-cat-query-pk ch id) (*f-cat-q-pk* ch id))
+(define (adb-cat-query-tenant-ts ch ten lo hi k) (*f-cat-q-ten-ts* ch ten lo hi k))
+(define (adb-cat-query-incident ch ten st tag ts-lo k) (*f-cat-q-inc* ch ten st tag ts-lo k))
+(define (adb-cat-agg-status ch lo hi amt-lo s1 s2)
+  (*f-cat-agg* ch lo hi amt-lo s1 s2)
+  (vector (*f-agg-out-at* 0) (*f-agg-out-at* 1) (*f-agg-out-at* 2) (*f-agg-out-at* 3) (*f-agg-out-at* 4)))
+(define (adb-cat-query-tag-status ch tag st k) (*f-cat-q-tag-st* ch tag st k))
+(define (adb-cat-count-status-amt ch st lo hi) (*f-cat-cnt-st-amt* ch st lo hi))
+
+(define (adb-cat-config! ch ad-on? win-sz) (*f-cat-config* ch (if ad-on? 1 0) win-sz))
+(define (adb-cat-should-decide? ch) (= (*f-cat-should-decide* ch) 1))
+(define (adb-cat-take-cum-stat! ch i) (*f-cat-take-cum* ch i))
+(define (adb-cat-take-win-top! ch) (*f-cat-take-win* ch))
+(define (adb-cat-last-win-cnt) (*f-cat-last-wcnt*))
+(define (adb-cat-win-hot-sid ch) (*f-cat-win-hsid* ch))
+(define (adb-cat-sample-arg ch i) (*f-cat-samp-arg* ch i))
+(define (adb-cat-sample-tag ch) (*f-cat-samp-tag* ch))
+(define (adb-cat-exec-line ch line) (*f-cat-exec-line* ch line))

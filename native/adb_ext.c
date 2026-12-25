@@ -53,6 +53,7 @@ enum {
 typedef struct adb_segment {
     uint32_t magic;
     uint32_t nrows;
+    uint32_t cap;
     int64_t* ids;
     int64_t* tss;
     int32_t* tenants;
@@ -425,6 +426,7 @@ static aura_v prim_seg_builder_finish(const aura_v* args, size_t nargs) {
     if (!seg) return fail("adb: oom");
     seg->magic = ADB_SEG_MAGIC;
     seg->nrows = b->nrows;
+    seg->cap = b->cap;
     seg->ids = b->ids;
     seg->tss = b->tss;
     seg->tenants = b->tenants;
@@ -2067,4 +2069,1628 @@ int64_t adb_c_seg_agg_status(void* sp, int64_t ts_lo, int64_t ts_hi,
 int64_t adb_c_agg_out_at(int64_t k) {
     if (k < 0 || k >= 5) return 0;
     return g_agg_out[k];
+}
+
+
+/* ============================================================================
+ * v2-3 Native Local Indexes (Hash/Inverted CSR, Ordered, Database Cracking)
+ * Exact C heap byte accounting + deterministic free for 20% hard budget GC.
+ * ============================================================================ */
+
+#define ADB_HIDX_MAGIC  0x41444248u /* 'ADBH' */
+#define ADB_CRACK_MAGIC 0x41444243u /* 'ADBC' */
+#define ADB_ORD_MAGIC   0x4144424Fu /* 'ADBO' */
+
+typedef struct adb_hash_index {
+    uint32_t  magic;
+    int       col;
+    uint32_t  nrows;
+    uint32_t  nkeys;
+    uint32_t  ht_cap;
+    int64_t*  ht_keys;
+    uint32_t* ht_offsets; /* UINT32_MAX = empty slot */
+    uint32_t* ht_counts;
+    uint32_t* postings;   /* ascending row indices per key */
+    size_t    bytes_used;
+} adb_hash_index;
+
+typedef struct adb_crack_bound {
+    int64_t  val;
+    uint32_t pos;
+} adb_crack_bound;
+
+typedef struct adb_crack_index {
+    uint32_t         magic;
+    int              col;
+    uint32_t         nrows;
+    uint32_t*        perm;
+    adb_crack_bound* bounds;
+    uint32_t         nbounds;
+    uint32_t         bcap;
+    size_t           bytes_used;
+} adb_crack_index;
+
+typedef struct adb_ord_index {
+    uint32_t  magic;
+    int       col;
+    uint32_t  nrows;
+    uint32_t* perm; /* row indices sorted by col value ascending */
+    size_t    bytes_used;
+} adb_ord_index;
+
+/* --- Hash / Inverted CSR Index --- */
+
+void adb_c_hidx_free(void* p) {
+    adb_hash_index* h = (adb_hash_index*)p;
+    if (!h) return;
+    if (h->magic == ADB_HIDX_MAGIC) {
+        free(h->ht_keys);
+        free(h->ht_offsets);
+        free(h->ht_counts);
+        free(h->postings);
+        h->magic = 0;
+    }
+    free(h);
+}
+
+void* adb_c_hidx_build(void* sp, int64_t col_in) {
+    adb_segment* seg = (adb_segment*)sp;
+    if (!seg || seg->magic != ADB_SEG_MAGIC || col_in < 0 || col_in > 5) return NULL;
+    int col = (int)col_in;
+    uint32_t n = seg->nrows;
+
+    adb_hash_index* idx = (adb_hash_index*)calloc(1, sizeof(adb_hash_index));
+    if (!idx) return NULL;
+    idx->magic = ADB_HIDX_MAGIC;
+    idx->col = col;
+    idx->nrows = n;
+
+    if (n == 0) {
+        idx->bytes_used = sizeof(adb_hash_index);
+        return idx;
+    }
+
+    /* Pass 1: count distinct keys and per-key frequencies using open-addressing table */
+    uint32_t cap = 64;
+    int64_t* keys = (int64_t*)malloc(cap * sizeof(int64_t));
+    uint32_t* cnts = (uint32_t*)calloc(cap, sizeof(uint32_t));
+    uint8_t* used = (uint8_t*)calloc(cap, sizeof(uint8_t));
+    if (!keys || !cnts || !used) {
+        free(keys); free(cnts); free(used); free(idx);
+        return NULL;
+    }
+
+    uint32_t nkeys = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        int64_t k = col_val_i64(seg, col, i);
+        if (nkeys * 2 >= cap) {
+            uint32_t ncap = cap * 2;
+            int64_t* nk = (int64_t*)malloc(ncap * sizeof(int64_t));
+            uint32_t* nc = (uint32_t*)calloc(ncap, sizeof(uint32_t));
+            uint8_t* nu = (uint8_t*)calloc(ncap, sizeof(uint8_t));
+            if (!nk || !nc || !nu) {
+                free(nk); free(nc); free(nu);
+                free(keys); free(cnts); free(used); free(idx);
+                return NULL;
+            }
+            uint32_t nmask = ncap - 1;
+            for (uint32_t s = 0; s < cap; s++) {
+                if (used[s]) {
+                    uint32_t ns = (uint32_t)hash_i64(keys[s]) & nmask;
+                    while (nu[ns]) ns = (ns + 1) & nmask;
+                    nu[ns] = 1;
+                    nk[ns] = keys[s];
+                    nc[ns] = cnts[s];
+                }
+            }
+            free(keys); free(cnts); free(used);
+            keys = nk; cnts = nc; used = nu; cap = ncap;
+        }
+        uint32_t mask = cap - 1;
+        uint32_t s = (uint32_t)hash_i64(k) & mask;
+        while (used[s] && keys[s] != k) s = (s + 1) & mask;
+        if (!used[s]) {
+            used[s] = 1;
+            keys[s] = k;
+            cnts[s] = 1;
+            nkeys++;
+        } else {
+            cnts[s]++;
+        }
+    }
+
+    uint32_t* offsets = (uint32_t*)malloc(cap * sizeof(uint32_t));
+    uint32_t* cursors = (uint32_t*)malloc(cap * sizeof(uint32_t));
+    uint32_t* postings = (uint32_t*)malloc(n * sizeof(uint32_t));
+    if (!offsets || !cursors || !postings) {
+        free(offsets); free(cursors); free(postings);
+        free(keys); free(cnts); free(used); free(idx);
+        return NULL;
+    }
+
+    uint32_t cur_off = 0;
+    for (uint32_t s = 0; s < cap; s++) {
+        if (used[s]) {
+            offsets[s] = cur_off;
+            cursors[s] = cur_off;
+            cur_off += cnts[s];
+        } else {
+            offsets[s] = UINT32_MAX;
+            cursors[s] = 0;
+        }
+    }
+    free(used);
+
+    /* Pass 2: scatter ascending row indices into CSR postings */
+    uint32_t mask = cap - 1;
+    for (uint32_t i = 0; i < n; i++) {
+        int64_t k = col_val_i64(seg, col, i);
+        uint32_t s = (uint32_t)hash_i64(k) & mask;
+        while (offsets[s] != UINT32_MAX && keys[s] != k) s = (s + 1) & mask;
+        postings[cursors[s]++] = i;
+    }
+    free(cursors);
+
+    idx->nkeys = nkeys;
+    idx->ht_cap = cap;
+    idx->ht_keys = keys;
+    idx->ht_offsets = offsets;
+    idx->ht_counts = cnts;
+    idx->postings = postings;
+    idx->bytes_used = sizeof(adb_hash_index) +
+                      (size_t)n * sizeof(uint32_t) +
+                      (size_t)cap * (sizeof(int64_t) + sizeof(uint32_t) * 2);
+    return idx;
+}
+
+int64_t adb_c_hidx_bytes(void* p) {
+    adb_hash_index* h = (adb_hash_index*)p;
+    return (h && h->magic == ADB_HIDX_MAGIC) ? (int64_t)h->bytes_used : 0;
+}
+
+static inline int hidx_find_slot(const adb_hash_index* h, int64_t key, uint32_t* out_off, uint32_t* out_cnt) {
+    if (!h || h->ht_cap == 0) return 0;
+    uint32_t mask = h->ht_cap - 1;
+    uint32_t s = (uint32_t)hash_i64(key) & mask;
+    while (h->ht_offsets[s] != UINT32_MAX) {
+        if (h->ht_keys[s] == key) {
+            *out_off = h->ht_offsets[s];
+            *out_cnt = h->ht_counts[s];
+            return 1;
+        }
+        s = (s + 1) & mask;
+    }
+    return 0;
+}
+
+int64_t adb_c_hidx_lookup_eq(void* hp, void* sp, int64_t val_int, const char* s) {
+    adb_hash_index* h = (adb_hash_index*)hp;
+    adb_segment* seg = (adb_segment*)sp;
+    if (!h || h->magic != ADB_HIDX_MAGIC || !seg || seg->magic != ADB_SEG_MAGIC) {
+        scan_res_reset(0);
+        return 0;
+    }
+    int64_t key = val_int;
+    if (h->col == COL_TAG) {
+        int32_t tc = s ? adb_lookup_tag(seg, s, strlen(s)) : -1;
+        if (tc < 0) { scan_res_reset(0); return 0; }
+        key = tc;
+    }
+    uint32_t off = 0, cnt = 0;
+    if (!hidx_find_slot(h, key, &off, &cnt)) {
+        scan_res_reset(0);
+        return 0;
+    }
+    scan_res_reset(cnt);
+    const uint32_t* post = h->postings + off;
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (scan_res_push(post[i]) != 0) return -1;
+    }
+    return (int64_t)cnt;
+}
+
+/* O(log |posting|) eq + ts-range lookup using CSR postings on ts-ordered segments */
+int64_t adb_c_hidx_lookup_eq_range(void* hp, void* sp, int64_t val_int, const char* s,
+                                   int64_t range_col, int64_t lo, int64_t hi) {
+    adb_hash_index* h = (adb_hash_index*)hp;
+    adb_segment* seg = (adb_segment*)sp;
+    if (!h || h->magic != ADB_HIDX_MAGIC || !seg || seg->magic != ADB_SEG_MAGIC) {
+        scan_res_reset(0);
+        return 0;
+    }
+    int64_t key = val_int;
+    if (h->col == COL_TAG) {
+        int32_t tc = s ? adb_lookup_tag(seg, s, strlen(s)) : -1;
+        if (tc < 0) { scan_res_reset(0); return 0; }
+        key = tc;
+    }
+    uint32_t off = 0, cnt = 0;
+    if (!hidx_find_slot(h, key, &off, &cnt)) {
+        scan_res_reset(0);
+        return 0;
+    }
+    const uint32_t* post = h->postings + off;
+    if (range_col == COL_TS && seg->ts_ordered) {
+        const int64_t* tss = seg->tss;
+        /* Binary search lower/upper bound on tss[post[k]] */
+        uint32_t l = 0, r = cnt;
+        while (l < r) {
+            uint32_t m = l + ((r - l) >> 1);
+            if (tss[post[m]] < lo) l = m + 1;
+            else r = m;
+        }
+        uint32_t i0 = l;
+        l = i0; r = cnt;
+        while (l < r) {
+            uint32_t m = l + ((r - l) >> 1);
+            if (tss[post[m]] <= hi) l = m + 1;
+            else r = m;
+        }
+        uint32_t i1 = l;
+        scan_res_reset(i1 - i0);
+        for (uint32_t k = i0; k < i1; k++) {
+            if (scan_res_push(post[k]) != 0) return -1;
+        }
+        return (int64_t)(i1 - i0);
+    }
+    scan_res_reset(cnt);
+    for (uint32_t k = 0; k < cnt; k++) {
+        uint32_t ri = post[k];
+        int64_t v = col_val_i64(seg, (int)range_col, ri);
+        if (v >= lo && v <= hi) {
+            if (scan_res_push(ri) != 0) return -1;
+        }
+    }
+    return (int64_t)g_scan_res.count;
+}
+
+/* Count-only eq + range using CSR postings (zero result materialization) */
+int64_t adb_c_hidx_count_eq_range(void* hp, void* sp, int64_t val_int, const char* s,
+                                  int64_t range_col, int64_t lo, int64_t hi) {
+    adb_hash_index* h = (adb_hash_index*)hp;
+    adb_segment* seg = (adb_segment*)sp;
+    if (!h || h->magic != ADB_HIDX_MAGIC || !seg || seg->magic != ADB_SEG_MAGIC) {
+        g_last_scanned = 0;
+        return 0;
+    }
+    int64_t key = val_int;
+    if (h->col == COL_TAG) {
+        int32_t tc = s ? adb_lookup_tag(seg, s, strlen(s)) : -1;
+        if (tc < 0) { g_last_scanned = 0; return 0; }
+        key = tc;
+    }
+    uint32_t off = 0, cnt = 0;
+    if (!hidx_find_slot(h, key, &off, &cnt)) {
+        g_last_scanned = 0;
+        return 0;
+    }
+    const uint32_t* post = h->postings + off;
+    if (range_col == COL_TS && seg->ts_ordered) {
+        const int64_t* tss = seg->tss;
+        uint32_t l = 0, r = cnt;
+        while (l < r) {
+            uint32_t m = l + ((r - l) >> 1);
+            if (tss[post[m]] < lo) l = m + 1;
+            else r = m;
+        }
+        uint32_t i0 = l;
+        l = i0; r = cnt;
+        while (l < r) {
+            uint32_t m = l + ((r - l) >> 1);
+            if (tss[post[m]] <= hi) l = m + 1;
+            else r = m;
+        }
+        uint32_t i1 = l;
+        g_last_scanned = (int64_t)(i1 - i0);
+        return (int64_t)(i1 - i0);
+    }
+    g_last_scanned = (int64_t)cnt;
+    int64_t out = 0;
+    for (uint32_t k = 0; k < cnt; k++) {
+        int64_t v = col_val_i64(seg, (int)range_col, post[k]);
+        out += (v >= lo && v <= hi);
+    }
+    return out;
+}
+
+/* Two-index sorted CSR posting intersection (+ optional residual filter for eq+eq or and4) */
+int64_t adb_c_hidx_intersect2(void* hp1, void* hp2, void* sp,
+                              int64_t v1, const char* s1,
+                              int64_t v2, const char* s2) {
+    adb_hash_index* h1 = (adb_hash_index*)hp1;
+    adb_hash_index* h2 = (adb_hash_index*)hp2;
+    adb_segment* seg = (adb_segment*)sp;
+    if (!h1 || h1->magic != ADB_HIDX_MAGIC || !h2 || h2->magic != ADB_HIDX_MAGIC ||
+        !seg || seg->magic != ADB_SEG_MAGIC) {
+        scan_res_reset(0);
+        return 0;
+    }
+    int64_t k1 = v1, k2 = v2;
+    if (h1->col == COL_TAG) {
+        int32_t tc = s1 ? adb_lookup_tag(seg, s1, strlen(s1)) : -1;
+        if (tc < 0) { scan_res_reset(0); return 0; }
+        k1 = tc;
+    }
+    if (h2->col == COL_TAG) {
+        int32_t tc = s2 ? adb_lookup_tag(seg, s2, strlen(s2)) : -1;
+        if (tc < 0) { scan_res_reset(0); return 0; }
+        k2 = tc;
+    }
+    uint32_t o1 = 0, c1 = 0, o2 = 0, c2 = 0;
+    if (!hidx_find_slot(h1, k1, &o1, &c1) || !hidx_find_slot(h2, k2, &o2, &c2)) {
+        scan_res_reset(0);
+        return 0;
+    }
+    const uint32_t* a = h1->postings + o1;
+    const uint32_t* b = h2->postings + o2;
+    uint32_t i = 0, j = 0;
+    scan_res_reset(c1 < c2 ? c1 : c2);
+    while (i < c1 && j < c2) {
+        uint32_t va = a[i], vb = b[j];
+        if (va == vb) {
+            if (scan_res_push(va) != 0) return -1;
+            i++; j++;
+        } else if (va < vb) {
+            i++;
+        } else {
+            j++;
+        }
+    }
+    g_scan_res.scanned = g_scan_res.count;
+    g_last_scanned = (int64_t)g_scan_res.count;
+    return (int64_t)g_scan_res.count;
+}
+
+/* --- Native Database Cracking Index (4 B/row compact uint32_t perm) --- */
+
+static int cmp_u32(const void* a, const void* b) {
+    uint32_t x = *(const uint32_t*)a;
+    uint32_t y = *(const uint32_t*)b;
+    return (x > y) - (x < y);
+}
+
+void adb_c_crack_free(void* p) {
+    adb_crack_index* c = (adb_crack_index*)p;
+    if (!c) return;
+    if (c->magic == ADB_CRACK_MAGIC) {
+        free(c->perm);
+        free(c->bounds);
+        c->magic = 0;
+    }
+    free(c);
+}
+
+void* adb_c_crack_new(void* sp, int64_t col_in) {
+    adb_segment* seg = (adb_segment*)sp;
+    if (!seg || seg->magic != ADB_SEG_MAGIC || col_in < 0 || col_in > 5) return NULL;
+    uint32_t n = seg->nrows;
+    adb_crack_index* c = (adb_crack_index*)calloc(1, sizeof(adb_crack_index));
+    if (!c) return NULL;
+    c->magic = ADB_CRACK_MAGIC;
+    c->col = (int)col_in;
+    c->nrows = n;
+    c->perm = (uint32_t*)malloc((n > 0 ? n : 1) * sizeof(uint32_t));
+    if (!c->perm) { free(c); return NULL; }
+    for (uint32_t i = 0; i < n; i++) c->perm[i] = i;
+    c->bcap = 16;
+    c->bounds = (adb_crack_bound*)malloc(c->bcap * sizeof(adb_crack_bound));
+    if (!c->bounds) { free(c->perm); free(c); return NULL; }
+    c->nbounds = 0;
+    c->bytes_used = sizeof(adb_crack_index) + (size_t)n * sizeof(uint32_t) +
+                    (size_t)c->bcap * sizeof(adb_crack_bound);
+    return c;
+}
+
+int64_t adb_c_crack_bytes(void* p) {
+    adb_crack_index* c = (adb_crack_index*)p;
+    return (c && c->magic == ADB_CRACK_MAGIC) ? (int64_t)c->bytes_used : 0;
+}
+
+int64_t adb_c_crack_bounds_count(void* p) {
+    adb_crack_index* c = (adb_crack_index*)p;
+    return (c && c->magic == ADB_CRACK_MAGIC) ? (int64_t)c->nbounds : 0;
+}
+
+static uint32_t crack_ensure_bound(adb_crack_index* c, const adb_segment* seg,
+                                   int64_t pivot, uint32_t* out_scanned) {
+    /* Binary search existing bounds */
+    uint32_t l = 0, r = c->nbounds;
+    while (l < r) {
+        uint32_t m = l + ((r - l) >> 1);
+        if (c->bounds[m].val < pivot) l = m + 1;
+        else r = m;
+    }
+    if (l < c->nbounds && c->bounds[l].val == pivot) {
+        *out_scanned = 0;
+        return c->bounds[l].pos;
+    }
+    uint32_t lo_p = (l == 0) ? 0 : c->bounds[l - 1].pos;
+    uint32_t hi_p = (l < c->nbounds) ? c->bounds[l].pos : c->nrows;
+    *out_scanned = hi_p - lo_p;
+
+    /* In-place partition perm[lo_p .. hi_p) around pivot: < pivot on left, >= pivot on right */
+    uint32_t* perm = c->perm;
+    int col = c->col;
+    uint32_t i = lo_p, j = hi_p;
+    if (col == COL_AMOUNT) {
+        const int64_t* amts = seg->amounts;
+        while (i < j) {
+            while (i < j && amts[perm[i]] < pivot) i++;
+            while (i < j && amts[perm[j - 1]] >= pivot) j--;
+            if (i < j) { uint32_t t = perm[i]; perm[i] = perm[j - 1]; perm[j - 1] = t; i++; j--; }
+        }
+    } else if (col == COL_TS) {
+        const int64_t* tss = seg->tss;
+        while (i < j) {
+            while (i < j && tss[perm[i]] < pivot) i++;
+            while (i < j && tss[perm[j - 1]] >= pivot) j--;
+            if (i < j) { uint32_t t = perm[i]; perm[i] = perm[j - 1]; perm[j - 1] = t; i++; j--; }
+        }
+    } else {
+        while (i < j) {
+            while (i < j && col_val_i64(seg, col, perm[i]) < pivot) i++;
+            while (i < j && col_val_i64(seg, col, perm[j - 1]) >= pivot) j--;
+            if (i < j) { uint32_t t = perm[i]; perm[i] = perm[j - 1]; perm[j - 1] = t; i++; j--; }
+        }
+    }
+    uint32_t pos = i;
+
+    /* Insert (pivot, pos) at index l */
+    if (c->nbounds >= c->bcap) {
+        uint32_t ncap = c->bcap * 2;
+        adb_crack_bound* nb = (adb_crack_bound*)realloc(c->bounds, ncap * sizeof(adb_crack_bound));
+        if (nb) {
+            c->bounds = nb;
+            c->bcap = ncap;
+            c->bytes_used = sizeof(adb_crack_index) + (size_t)c->nrows * sizeof(uint32_t) +
+                            (size_t)c->bcap * sizeof(adb_crack_bound);
+        }
+    }
+    if (c->nbounds < c->bcap) {
+        if (l < c->nbounds) {
+            memmove(c->bounds + l + 1, c->bounds + l, (c->nbounds - l) * sizeof(adb_crack_bound));
+        }
+        c->bounds[l].val = pivot;
+        c->bounds[l].pos = pos;
+        c->nbounds++;
+    }
+    return pos;
+}
+
+static int64_t crack_emit_slice(const adb_crack_index* c, uint32_t p1, uint32_t p2, uint32_t extra_scanned) {
+    uint32_t cnt = (p2 > p1) ? (p2 - p1) : 0;
+    scan_res_reset(extra_scanned + cnt);
+    if (cnt == 0) return 0;
+    if (cnt > g_scan_res.cap) {
+        uint32_t ncap = g_scan_res.cap ? g_scan_res.cap : 1024;
+        while (ncap < cnt) ncap *= 2;
+        uint32_t* nd = (uint32_t*)realloc(g_scan_res.idxs, ncap * sizeof(uint32_t));
+        if (!nd) return -1;
+        g_scan_res.idxs = nd;
+        g_scan_res.cap = ncap;
+    }
+    memcpy(g_scan_res.idxs, c->perm + p1, cnt * sizeof(uint32_t));
+    g_scan_res.count = cnt;
+    if (cnt > 1) qsort(g_scan_res.idxs, cnt, sizeof(uint32_t), cmp_u32);
+    return (int64_t)cnt;
+}
+
+int64_t adb_c_crack_range(void* cp, void* sp, int64_t lo, int64_t hi) {
+    adb_crack_index* c = (adb_crack_index*)cp;
+    adb_segment* seg = (adb_segment*)sp;
+    if (!c || c->magic != ADB_CRACK_MAGIC || !seg || seg->magic != ADB_SEG_MAGIC) {
+        scan_res_reset(0); return 0;
+    }
+    uint32_t sc1 = 0, sc2 = 0;
+    uint32_t p1 = crack_ensure_bound(c, seg, lo, &sc1);
+    uint32_t p2 = crack_ensure_bound(c, seg, hi + 1, &sc2);
+    return crack_emit_slice(c, p1, p2, sc1 + sc2);
+}
+
+int64_t adb_c_crack_ge(void* cp, void* sp, int64_t lo) {
+    adb_crack_index* c = (adb_crack_index*)cp;
+    adb_segment* seg = (adb_segment*)sp;
+    if (!c || c->magic != ADB_CRACK_MAGIC || !seg || seg->magic != ADB_SEG_MAGIC) {
+        scan_res_reset(0); return 0;
+    }
+    uint32_t sc1 = 0;
+    uint32_t p1 = crack_ensure_bound(c, seg, lo, &sc1);
+    return crack_emit_slice(c, p1, c->nrows, sc1);
+}
+
+int64_t adb_c_crack_le(void* cp, void* sp, int64_t hi) {
+    adb_crack_index* c = (adb_crack_index*)cp;
+    adb_segment* seg = (adb_segment*)sp;
+    if (!c || c->magic != ADB_CRACK_MAGIC || !seg || seg->magic != ADB_SEG_MAGIC) {
+        scan_res_reset(0); return 0;
+    }
+    uint32_t sc2 = 0;
+    uint32_t p2 = crack_ensure_bound(c, seg, hi + 1, &sc2);
+    return crack_emit_slice(c, 0, p2, sc2);
+}
+
+/* --- Native Ordered Projection Index (4 B/row compact uint32_t perm) --- */
+
+typedef struct ord_sort_ctx {
+    const adb_segment* seg;
+    int col;
+} ord_sort_ctx;
+
+static ord_sort_ctx g_ord_ctx = { NULL, 0 };
+
+static int cmp_ord_idx(const void* a, const void* b) {
+    uint32_t ia = *(const uint32_t*)a;
+    uint32_t ib = *(const uint32_t*)b;
+    int64_t va = col_val_i64(g_ord_ctx.seg, g_ord_ctx.col, ia);
+    int64_t vb = col_val_i64(g_ord_ctx.seg, g_ord_ctx.col, ib);
+    if (va != vb) return (va > vb) - (va < vb);
+    return (ia > ib) - (ia < ib);
+}
+
+void adb_c_ord_free(void* p) {
+    adb_ord_index* o = (adb_ord_index*)p;
+    if (!o) return;
+    if (o->magic == ADB_ORD_MAGIC) {
+        free(o->perm);
+        o->magic = 0;
+    }
+    free(o);
+}
+
+void* adb_c_ord_build(void* sp, int64_t col_in) {
+    adb_segment* seg = (adb_segment*)sp;
+    if (!seg || seg->magic != ADB_SEG_MAGIC || col_in < 0 || col_in > 5) return NULL;
+    uint32_t n = seg->nrows;
+    adb_ord_index* o = (adb_ord_index*)calloc(1, sizeof(adb_ord_index));
+    if (!o) return NULL;
+    o->magic = ADB_ORD_MAGIC;
+    o->col = (int)col_in;
+    o->nrows = n;
+    o->perm = (uint32_t*)malloc((n > 0 ? n : 1) * sizeof(uint32_t));
+    if (!o->perm) { free(o); return NULL; }
+    for (uint32_t i = 0; i < n; i++) o->perm[i] = i;
+    if (n > 1) {
+        g_ord_ctx.seg = seg;
+        g_ord_ctx.col = (int)col_in;
+        qsort(o->perm, n, sizeof(uint32_t), cmp_ord_idx);
+    }
+    o->bytes_used = sizeof(adb_ord_index) + (size_t)n * sizeof(uint32_t);
+    return o;
+}
+
+int64_t adb_c_ord_bytes(void* p) {
+    adb_ord_index* o = (adb_ord_index*)p;
+    return (o && o->magic == ADB_ORD_MAGIC) ? (int64_t)o->bytes_used : 0;
+}
+
+int64_t adb_c_ord_range(void* op, void* sp, int64_t lo, int64_t hi) {
+    adb_ord_index* o = (adb_ord_index*)op;
+    adb_segment* seg = (adb_segment*)sp;
+    if (!o || o->magic != ADB_ORD_MAGIC || !seg || seg->magic != ADB_SEG_MAGIC) {
+        scan_res_reset(0); return 0;
+    }
+    uint32_t n = o->nrows;
+    const uint32_t* perm = o->perm;
+    int col = o->col;
+    uint32_t l = 0, r = n;
+    while (l < r) {
+        uint32_t m = l + ((r - l) >> 1);
+        if (col_val_i64(seg, col, perm[m]) < lo) l = m + 1;
+        else r = m;
+    }
+    uint32_t i0 = l;
+    l = i0; r = n;
+    while (l < r) {
+        uint32_t m = l + ((r - l) >> 1);
+        if (col_val_i64(seg, col, perm[m]) <= hi) l = m + 1;
+        else r = m;
+    }
+    uint32_t i1 = l;
+    uint32_t cnt = i1 - i0;
+    scan_res_reset(cnt);
+    if (cnt == 0) return 0;
+    if (cnt > g_scan_res.cap) {
+        uint32_t ncap = g_scan_res.cap ? g_scan_res.cap : 1024;
+        while (ncap < cnt) ncap *= 2;
+        uint32_t* nd = (uint32_t*)realloc(g_scan_res.idxs, ncap * sizeof(uint32_t));
+        if (!nd) return -1;
+        g_scan_res.idxs = nd;
+        g_scan_res.cap = ncap;
+    }
+    memcpy(g_scan_res.idxs, perm + i0, cnt * sizeof(uint32_t));
+    g_scan_res.count = cnt;
+    if (cnt > 1) qsort(g_scan_res.idxs, cnt, sizeof(uint32_t), cmp_u32);
+    return (int64_t)cnt;
+}
+
+
+/* --- v2-3 Native residual-filtered index lookups (zero wasted row materialization) --- */
+
+int64_t adb_c_hidx_filter_eq_eq(void* hp, void* sp, int64_t v1, const char* s1,
+                                int64_t c2, int64_t v2, const char* s2) {
+    adb_hash_index* h = (adb_hash_index*)hp;
+    adb_segment* seg = (adb_segment*)sp;
+    if (!h || h->magic != ADB_HIDX_MAGIC || !seg || seg->magic != ADB_SEG_MAGIC) {
+        scan_res_reset(0); return 0;
+    }
+    int64_t k1 = v1;
+    if (h->col == COL_TAG) {
+        int32_t tc = s1 ? adb_lookup_tag(seg, s1, strlen(s1)) : -1;
+        if (tc < 0) { scan_res_reset(0); return 0; }
+        k1 = tc;
+    }
+    if (c2 == COL_TAG) {
+        int32_t tc = s2 ? adb_lookup_tag(seg, s2, strlen(s2)) : -1;
+        if (tc < 0) { scan_res_reset(0); return 0; }
+        v2 = tc;
+    }
+    uint32_t off = 0, cnt = 0;
+    if (!hidx_find_slot(h, k1, &off, &cnt)) {
+        scan_res_reset(0); return 0;
+    }
+    const uint32_t* post = h->postings + off;
+    scan_res_reset(cnt);
+    if (c2 == COL_STATUS) {
+        int32_t sv = (int32_t)v2;
+        const int32_t* sts = seg->statuses;
+        for (uint32_t k = 0; k < cnt; k++) {
+            uint32_t ri = post[k];
+            if (sts[ri] == sv) { if (scan_res_push(ri) != 0) return -1; }
+        }
+    } else if (c2 == COL_TENANT) {
+        int32_t tv = (int32_t)v2;
+        const int32_t* tens = seg->tenants;
+        for (uint32_t k = 0; k < cnt; k++) {
+            uint32_t ri = post[k];
+            if (tens[ri] == tv) { if (scan_res_push(ri) != 0) return -1; }
+        }
+    } else if (c2 == COL_TAG) {
+        int32_t tcv = (int32_t)v2;
+        const int32_t* tcs = seg->tag_codes;
+        for (uint32_t k = 0; k < cnt; k++) {
+            uint32_t ri = post[k];
+            if (tcs[ri] == tcv) { if (scan_res_push(ri) != 0) return -1; }
+        }
+    } else {
+        for (uint32_t k = 0; k < cnt; k++) {
+            uint32_t ri = post[k];
+            if (col_val_i64(seg, (int)c2, ri) == v2) { if (scan_res_push(ri) != 0) return -1; }
+        }
+    }
+    return (int64_t)g_scan_res.count;
+}
+
+int64_t adb_c_hidx_filter_eq_ge(void* hp, void* sp, int64_t v1, const char* s1,
+                                int64_t c2, int64_t lo2) {
+    adb_hash_index* h = (adb_hash_index*)hp;
+    adb_segment* seg = (adb_segment*)sp;
+    if (!h || h->magic != ADB_HIDX_MAGIC || !seg || seg->magic != ADB_SEG_MAGIC) {
+        scan_res_reset(0); return 0;
+    }
+    int64_t k1 = v1;
+    if (h->col == COL_TAG) {
+        int32_t tc = s1 ? adb_lookup_tag(seg, s1, strlen(s1)) : -1;
+        if (tc < 0) { scan_res_reset(0); return 0; }
+        k1 = tc;
+    }
+    uint32_t off = 0, cnt = 0;
+    if (!hidx_find_slot(h, k1, &off, &cnt)) {
+        scan_res_reset(0); return 0;
+    }
+    const uint32_t* post = h->postings + off;
+    uint32_t i0 = 0;
+    if (c2 == COL_TS && seg->ts_ordered) {
+        const int64_t* tss = seg->tss;
+        uint32_t l = 0, r = cnt;
+        while (l < r) {
+            uint32_t m = l + ((r - l) >> 1);
+            if (tss[post[m]] < lo2) l = m + 1;
+            else r = m;
+        }
+        i0 = l;
+        scan_res_reset(cnt - i0);
+        for (uint32_t k = i0; k < cnt; k++) {
+            if (scan_res_push(post[k]) != 0) return -1;
+        }
+        return (int64_t)g_scan_res.count;
+    }
+    scan_res_reset(cnt);
+    if (c2 == COL_AMOUNT) {
+        const int64_t* amts = seg->amounts;
+        for (uint32_t k = 0; k < cnt; k++) {
+            uint32_t ri = post[k];
+            if (amts[ri] >= lo2) { if (scan_res_push(ri) != 0) return -1; }
+        }
+    } else {
+        for (uint32_t k = 0; k < cnt; k++) {
+            uint32_t ri = post[k];
+            if (col_val_i64(seg, (int)c2, ri) >= lo2) { if (scan_res_push(ri) != 0) return -1; }
+        }
+    }
+    return (int64_t)g_scan_res.count;
+}
+
+int64_t adb_c_hidx_filter_and4(void* hp, void* sp,
+                               int64_t c1, int64_t v1,
+                               int64_t c2, int64_t v2,
+                               int64_t c3, const char* s3,
+                               int64_t c4, int64_t lo4) {
+    adb_hash_index* h = (adb_hash_index*)hp;
+    adb_segment* seg = (adb_segment*)sp;
+    if (!h || h->magic != ADB_HIDX_MAGIC || !seg || seg->magic != ADB_SEG_MAGIC) {
+        scan_res_reset(0); return 0;
+    }
+    int64_t v3 = 0;
+    if (c3 == COL_TAG) {
+        int32_t tc = s3 ? adb_lookup_tag(seg, s3, strlen(s3)) : -1;
+        if (tc < 0) { scan_res_reset(0); return 0; }
+        v3 = tc;
+    } else if (s3) {
+        v3 = strtoll(s3, NULL, 10);
+    }
+    int64_t key = (h->col == c1) ? v1 : (h->col == c2) ? v2 : (h->col == c3) ? v3 : v1;
+    uint32_t off = 0, cnt = 0;
+    if (!hidx_find_slot(h, key, &off, &cnt)) {
+        scan_res_reset(0); return 0;
+    }
+    const uint32_t* post = h->postings + off;
+    uint32_t i0 = 0;
+    if (c4 == COL_TS && seg->ts_ordered) {
+        const int64_t* tss = seg->tss;
+        uint32_t l = 0, r = cnt;
+        while (l < r) {
+            uint32_t m = l + ((r - l) >> 1);
+            if (tss[post[m]] < lo4) l = m + 1;
+            else r = m;
+        }
+        i0 = l;
+    }
+    scan_res_reset(cnt - i0);
+    if (c1 == COL_TENANT && c2 == COL_STATUS && c3 == COL_TAG && c4 == COL_TS && seg->ts_ordered) {
+        int32_t tv = (int32_t)v1, sv = (int32_t)v2, tcv = (int32_t)v3;
+        const int32_t* tens = seg->tenants;
+        const int32_t* sts = seg->statuses;
+        const int32_t* tcs = seg->tag_codes;
+        for (uint32_t k = i0; k < cnt; k++) {
+            uint32_t ri = post[k];
+            if (tens[ri] == tv && sts[ri] == sv && tcs[ri] == tcv) {
+                if (scan_res_push(ri) != 0) return -1;
+            }
+        }
+    } else {
+        for (uint32_t k = i0; k < cnt; k++) {
+            uint32_t ri = post[k];
+            if (col_val_i64(seg, (int)c1, ri) == v1 &&
+                col_val_i64(seg, (int)c2, ri) == v2 &&
+                col_val_i64(seg, (int)c3, ri) == v3 &&
+                col_val_i64(seg, (int)c4, ri) >= lo4) {
+                if (scan_res_push(ri) != 0) return -1;
+            }
+        }
+    }
+    return (int64_t)g_scan_res.count;
+}
+
+
+/* --- v2-3 Native Top-K slice + single-call TSV formatter for zero-FFI-churn reads --- */
+
+static char*  g_fmt_buf = NULL;
+static size_t g_fmt_cap = 0;
+
+static int fmt_reserve(size_t need) {
+    if (need <= g_fmt_cap) return 0;
+    size_t ncap = g_fmt_cap ? g_fmt_cap * 2 : 16384;
+    while (ncap < need) ncap *= 2;
+    char* nb = (char*)realloc(g_fmt_buf, ncap);
+    if (!nb) return -1;
+    g_fmt_buf = nb;
+    g_fmt_cap = ncap;
+    return 0;
+}
+
+/* Slice g_scan_res in place to at most limit rows (from_tail=1 keeps last limit in reverse order). */
+int64_t adb_c_res_slice(int64_t limit, int64_t from_tail) {
+    if (limit <= 0) {
+        g_scan_res.count = 0;
+        return 0;
+    }
+    uint32_t lim = (uint32_t)limit;
+    uint32_t cnt = g_scan_res.count;
+    if (from_tail) {
+        uint32_t take = cnt < lim ? cnt : lim;
+        uint32_t start = cnt - take;
+        if (start > 0) {
+            memmove(g_scan_res.idxs, g_scan_res.idxs + start, take * sizeof(uint32_t));
+        }
+        /* Reverse so newest (highest ts/id) comes first */
+        for (uint32_t i = 0, j = take ? take - 1 : 0; i < j; i++, j--) {
+            uint32_t t = g_scan_res.idxs[i];
+            g_scan_res.idxs[i] = g_scan_res.idxs[j];
+            g_scan_res.idxs[j] = t;
+        }
+        g_scan_res.count = take;
+    } else {
+        if (cnt > lim) g_scan_res.count = lim;
+    }
+    return (int64_t)g_scan_res.count;
+}
+
+/* Format current g_scan_res rows for segment sp into a single TSV string:
+ *   mode 0: id\tts\ttenant\tstatus\tamount\ttag\n
+ *   mode 1: id\tts\tamount\n
+ *   mode 2: id\n
+ */
+const char* adb_c_res_format_tsv(void* sp, int64_t mode) {
+    adb_segment* seg = (adb_segment*)sp;
+    if (!seg || seg->magic != ADB_SEG_MAGIC || g_scan_res.count == 0) return "";
+    size_t est = (size_t)g_scan_res.count * 96 + 64;
+    if (fmt_reserve(est) != 0) return "";
+    size_t pos = 0;
+    for (uint32_t k = 0; k < g_scan_res.count; k++) {
+        uint32_t ri = g_scan_res.idxs[k];
+        if (fmt_reserve(pos + 160) != 0) return "";
+        int n = 0;
+        if (mode == 0) {
+            int32_t tc = seg->tag_codes[ri];
+            n = snprintf(g_fmt_buf + pos, g_fmt_cap - pos, "%lld\t%lld\t%d\t%d\t%lld\t%s\n",
+                         (long long)seg->ids[ri], (long long)seg->tss[ri],
+                         seg->tenants[ri], seg->statuses[ri],
+                         (long long)seg->amounts[ri], seg->tag_dict[tc]);
+        } else if (mode == 1) {
+            n = snprintf(g_fmt_buf + pos, g_fmt_cap - pos, "%lld\t%lld\t%lld\n",
+                         (long long)seg->ids[ri], (long long)seg->tss[ri],
+                         (long long)seg->amounts[ri]);
+        } else {
+            n = snprintf(g_fmt_buf + pos, g_fmt_cap - pos, "%lld\n",
+                         (long long)seg->ids[ri]);
+        }
+        if (n > 0) pos += (size_t)n;
+    }
+    g_fmt_buf[pos] = '\0';
+    return g_fmt_buf;
+}
+
+
+/* --- v2-3/v2-4 Native Mutable Delta (reuses adb_segment C11 scan/count/agg/TSV primitives) --- */
+
+static int seg_grow(adb_segment* seg, uint32_t need) {
+    if (need <= seg->cap) return 0;
+    uint32_t ncap = seg->cap ? seg->cap * 2 : 1024;
+    while (ncap < need) ncap *= 2;
+    int64_t* n_ids = (int64_t*)realloc(seg->ids, ncap * sizeof(int64_t));
+    int64_t* n_tss = (int64_t*)realloc(seg->tss, ncap * sizeof(int64_t));
+    int32_t* n_tens = (int32_t*)realloc(seg->tenants, ncap * sizeof(int32_t));
+    int32_t* n_stats = (int32_t*)realloc(seg->statuses, ncap * sizeof(int32_t));
+    int64_t* n_amts = (int64_t*)realloc(seg->amounts, ncap * sizeof(int64_t));
+    int32_t* n_tcs = (int32_t*)realloc(seg->tag_codes, ncap * sizeof(int32_t));
+    if (n_ids) seg->ids = n_ids;
+    if (n_tss) seg->tss = n_tss;
+    if (n_tens) seg->tenants = n_tens;
+    if (n_stats) seg->statuses = n_stats;
+    if (n_amts) seg->amounts = n_amts;
+    if (n_tcs) seg->tag_codes = n_tcs;
+    if (!n_ids || !n_tss || !n_tens || !n_stats || !n_amts || !n_tcs) return -1;
+    seg->cap = ncap;
+    return 0;
+}
+
+void* adb_c_delta_new(int64_t cap_in) {
+    uint32_t cap = (cap_in <= 0) ? 1024 : (uint32_t)cap_in;
+    adb_segment* seg = alloc_seg_with_cap(cap);
+    if (!seg) return NULL;
+    seg->id_ordered = 1;
+    seg->ts_ordered = 1;
+    seg->checksum = 0;
+    return seg;
+}
+
+int64_t adb_c_delta_push(void* sp, int64_t id, int64_t ts, int64_t tenant,
+                         int64_t status, int64_t amount, const char* tag) {
+    adb_segment* seg = (adb_segment*)sp;
+    if (!seg || seg->magic != ADB_SEG_MAGIC || !tag) return -1;
+    if (seg->nrows >= seg->cap) {
+        if (seg_grow(seg, seg->nrows + 1) != 0) return -1;
+    }
+    size_t tlen = strlen(tag);
+    int32_t tc = adb_intern_tag(&seg->tag_dict, &seg->tag_lens, &seg->tag_dict_len, &seg->tag_dict_cap, tag, tlen);
+    if (tc < 0) return -1;
+    uint32_t i = seg->nrows++;
+    seg->ids[i] = id;
+    seg->tss[i] = ts;
+    seg->tenants[i] = (int32_t)tenant;
+    seg->statuses[i] = (int32_t)status;
+    seg->amounts[i] = amount;
+    seg->tag_codes[i] = tc;
+    seg->checksum += id;
+    if (i > 0) {
+        if (id <= seg->ids[i - 1]) seg->id_ordered = 0;
+        if (ts < seg->tss[i - 1]) seg->ts_ordered = 0;
+    }
+    if (seg->pk_cap > 0) {
+        free(seg->pk_keys); free(seg->pk_vals);
+        seg->pk_keys = NULL; seg->pk_vals = NULL; seg->pk_cap = 0;
+    }
+    return (int64_t)seg->nrows;
+}
+
+int64_t adb_c_delta_push_csv(void* sp, const char* buf) {
+    adb_segment* seg = (adb_segment*)sp;
+    if (!seg || seg->magic != ADB_SEG_MAGIC || !buf) return -1;
+    const char* p = buf;
+    int64_t added = 0;
+    while (*p) {
+        while (*p == '\n' || *p == '\r') p++;
+        if (!*p) break;
+        const char* line_end = p;
+        while (*line_end && *line_end != '\n' && *line_end != '\r') line_end++;
+        const char* cur = p;
+        int64_t id, ts, tenant, status, amount;
+        if (parse_i64(&cur, line_end, &id) == 0 && cur < line_end && *cur == ',') {
+            cur++;
+            if (parse_i64(&cur, line_end, &ts) == 0 && cur < line_end && *cur == ',') {
+                cur++;
+                if (parse_i64(&cur, line_end, &tenant) == 0 && cur < line_end && *cur == ',') {
+                    cur++;
+                    if (parse_i64(&cur, line_end, &status) == 0 && cur < line_end && *cur == ',') {
+                        cur++;
+                        if (parse_i64(&cur, line_end, &amount) == 0 && cur < line_end && *cur == ',') {
+                            cur++;
+                            size_t tlen = (size_t)(line_end - cur);
+                            if (seg->nrows >= seg->cap && seg_grow(seg, seg->nrows + 1) != 0) return -1;
+                            int32_t tc = adb_intern_tag(&seg->tag_dict, &seg->tag_lens, &seg->tag_dict_len, &seg->tag_dict_cap, cur, tlen);
+                            if (tc < 0) return -1;
+                            uint32_t i = seg->nrows++;
+                            seg->ids[i] = id;
+                            seg->tss[i] = ts;
+                            seg->tenants[i] = (int32_t)tenant;
+                            seg->statuses[i] = (int32_t)status;
+                            seg->amounts[i] = amount;
+                            seg->tag_codes[i] = tc;
+                            seg->checksum += id;
+                            if (i > 0) {
+                                if (id <= seg->ids[i - 1]) seg->id_ordered = 0;
+                                if (ts < seg->tss[i - 1]) seg->ts_ordered = 0;
+                            }
+                            added++;
+                        }
+                    }
+                }
+            }
+        }
+        p = line_end;
+    }
+    if (added > 0 && seg->pk_cap > 0) {
+        free(seg->pk_keys); free(seg->pk_vals);
+        seg->pk_keys = NULL; seg->pk_vals = NULL; seg->pk_cap = 0;
+    }
+    return added;
+}
+
+void adb_c_delta_clear(void* sp) {
+    adb_segment* seg = (adb_segment*)sp;
+    if (!seg || seg->magic != ADB_SEG_MAGIC) return;
+    seg->nrows = 0;
+    seg->checksum = 0;
+    seg->id_ordered = 1;
+    seg->ts_ordered = 1;
+    if (seg->pk_cap > 0) {
+        free(seg->pk_keys); free(seg->pk_vals);
+        seg->pk_keys = NULL; seg->pk_vals = NULL; seg->pk_cap = 0;
+    }
+}
+
+void* adb_c_delta_freeze(void* sp, int64_t next_cap_in) {
+    adb_segment* d = (adb_segment*)sp;
+    if (!d || d->magic != ADB_SEG_MAGIC || d->nrows == 0) return NULL;
+    adb_seg_compute_meta(d);
+    uint32_t next_cap = (next_cap_in <= 0) ? 1024 : (uint32_t)next_cap_in;
+    adb_segment* fresh = alloc_seg_with_cap(next_cap);
+    if (!fresh) return NULL;
+    adb_segment* frozen = (adb_segment*)calloc(1, sizeof(adb_segment));
+    if (!frozen) { adb_seg_finalizer(fresh); return NULL; }
+    *frozen = *d;
+    /* Transfer fresh empty buffers into delta d */
+    *d = *fresh;
+    d->id_ordered = 1;
+    d->ts_ordered = 1;
+    d->checksum = 0;
+    free(fresh);
+    return frozen;
+}
+
+
+/* --- v2-3 Native Catalog Fast-Path Router (uses Aura-managed native segments & indexes) --- */
+
+#define ADB_CAT_MAGIC 0x41444243u /* 'ADBC' */
+
+typedef struct adb_cat_entry {
+    int64_t          seg_id;
+    adb_segment*     seg;
+    adb_hash_index*  hidx[6];
+    adb_crack_index* crack[6];
+} adb_cat_entry;
+
+typedef struct adb_catalog {
+    uint32_t       magic;
+    adb_cat_entry* entries;
+    uint32_t       len;
+    uint32_t       cap;
+    adb_segment*   delta;
+    int64_t        last_stats[6]; /* 0:row_cnt, 1:zm_ex, 2:idx_hits, 3:unidx, 4:rows_sc, 5:hot_sid */
+    int64_t        cum_stats[6];  /* cumulative since last sync to Aura */
+    int64_t        win_size;
+    int64_t        win_queries;
+    int64_t        adaptive_on;
+    /* Last unindexed hot query sample for Aura observer sync (template 1..6) */
+    int64_t        win_unidx_cnt[7];
+    int64_t        win_tot_cnt[7];
+    int64_t        win_hot_sid;
+    int64_t        last_sample_args[5]; /* concrete args of most recent unindexed query */
+    char           last_sample_tag[32];
+} adb_catalog;
+
+static char*  g_cat_buf = NULL;
+static size_t g_cat_cap = 0;
+static size_t g_cat_pos = 0;
+
+static int cat_buf_reserve(size_t need) {
+    if (need <= g_cat_cap) return 0;
+    size_t ncap = g_cat_cap ? g_cat_cap * 2 : 32768;
+    while (ncap < need) ncap *= 2;
+    char* nb = (char*)realloc(g_cat_buf, ncap);
+    if (!nb) return -1;
+    g_cat_buf = nb;
+    g_cat_cap = ncap;
+    return 0;
+}
+
+static void cat_buf_reset(void) {
+    g_cat_pos = 0;
+    if (cat_buf_reserve(64) == 0) g_cat_buf[0] = '\0';
+}
+
+static void cat_buf_append_res(adb_segment* seg, int64_t mode) {
+    for (uint32_t k = 0; k < g_scan_res.count; k++) {
+        uint32_t ri = g_scan_res.idxs[k];
+        if (cat_buf_reserve(g_cat_pos + 160) != 0) return;
+        int n = 0;
+        if (mode == 0) {
+            int32_t tc = seg->tag_codes[ri];
+            n = snprintf(g_cat_buf + g_cat_pos, g_cat_cap - g_cat_pos, "%lld\t%lld\t%d\t%d\t%lld\t%s\n",
+                         (long long)seg->ids[ri], (long long)seg->tss[ri],
+                         seg->tenants[ri], seg->statuses[ri],
+                         (long long)seg->amounts[ri], seg->tag_dict[tc]);
+        } else if (mode == 1) {
+            n = snprintf(g_cat_buf + g_cat_pos, g_cat_cap - g_cat_pos, "%lld\t%lld\t%lld\n",
+                         (long long)seg->ids[ri], (long long)seg->tss[ri],
+                         (long long)seg->amounts[ri]);
+        } else {
+            n = snprintf(g_cat_buf + g_cat_pos, g_cat_cap - g_cat_pos, "%lld\n",
+                         (long long)seg->ids[ri]);
+        }
+        if (n > 0) g_cat_pos += (size_t)n;
+    }
+    if (g_cat_buf) g_cat_buf[g_cat_pos] = '\0';
+}
+
+void* adb_c_cat_new(void) {
+    adb_catalog* c = (adb_catalog*)calloc(1, sizeof(adb_catalog));
+    if (!c) return NULL;
+    c->magic = ADB_CAT_MAGIC;
+    return c;
+}
+
+void adb_c_cat_free(void* cp) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c) return;
+    if (c->magic == ADB_CAT_MAGIC) {
+        free(c->entries);
+        c->entries = NULL;
+        c->len = 0; c->cap = 0;
+        c->magic = 0;
+    }
+    free(c);
+}
+
+void adb_c_cat_set_delta(void* cp, void* dp) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC) return;
+    c->delta = (adb_segment*)dp;
+}
+
+void adb_c_cat_add_seg(void* cp, int64_t seg_id, void* sp) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC || !sp) return;
+    if (c->len >= c->cap) {
+        uint32_t ncap = c->cap ? c->cap * 2 : 16;
+        adb_cat_entry* ne = (adb_cat_entry*)realloc(c->entries, ncap * sizeof(adb_cat_entry));
+        if (!ne) return;
+        c->entries = ne;
+        c->cap = ncap;
+    }
+    adb_cat_entry* e = &c->entries[c->len++];
+    memset(e, 0, sizeof(*e));
+    e->seg_id = seg_id;
+    e->seg = (adb_segment*)sp;
+}
+
+static adb_cat_entry* cat_find_entry(adb_catalog* c, int64_t seg_id) {
+    for (uint32_t i = 0; i < c->len; i++) {
+        if (c->entries[i].seg_id == seg_id) return &c->entries[i];
+    }
+    return NULL;
+}
+
+void adb_c_cat_set_hidx(void* cp, int64_t seg_id, int64_t col, void* hp) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC || col < 0 || col > 5) return;
+    adb_cat_entry* e = cat_find_entry(c, seg_id);
+    if (e) e->hidx[col] = (adb_hash_index*)hp;
+}
+
+void adb_c_cat_drop_hidx(void* cp, int64_t seg_id, int64_t col) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC || col < 0 || col > 5) return;
+    adb_cat_entry* e = cat_find_entry(c, seg_id);
+    if (e) e->hidx[col] = NULL;
+}
+
+void adb_c_cat_set_crack(void* cp, int64_t seg_id, int64_t col, void* kp) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC || col < 0 || col > 5) return;
+    adb_cat_entry* e = cat_find_entry(c, seg_id);
+    if (e) e->crack[col] = (adb_crack_index*)kp;
+}
+
+void adb_c_cat_drop_crack(void* cp, int64_t seg_id, int64_t col) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC || col < 0 || col > 5) return;
+    adb_cat_entry* e = cat_find_entry(c, seg_id);
+    if (e) e->crack[col] = NULL;
+}
+
+int64_t adb_c_cat_stat_at(void* cp, int64_t idx) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC || idx < 0 || idx > 5) return 0;
+    return c->last_stats[idx];
+}
+
+const char* adb_c_cat_query_pk(void* cp, int64_t id) {
+    adb_catalog* c = (adb_catalog*)cp;
+    cat_buf_reset();
+    if (!c || c->magic != ADB_CAT_MAGIC) return "";
+    memset(c->last_stats, 0, sizeof(c->last_stats));
+    if (c->len > 0) c->last_stats[5] = c->entries[c->len - 1].seg_id;
+    if (c->delta && c->delta->nrows > 0) {
+        int64_t ri = adb_c_seg_find_pk(c->delta, id);
+        c->last_stats[4] += 1;
+        if (ri >= 0) {
+            scan_res_reset(1);
+            scan_res_push((uint32_t)ri);
+            cat_buf_append_res(c->delta, 0);
+            c->last_stats[0] = 1;
+            return g_cat_buf ? g_cat_buf : "";
+        }
+    }
+    for (int64_t i = (int64_t)c->len - 1; i >= 0; i--) {
+        adb_segment* seg = c->entries[i].seg;
+        if (seg->nrows == 0) continue;
+        if (id < seg->zm_min[COL_ID] || id > seg->zm_max[COL_ID]) {
+            c->last_stats[1] += 1;
+            continue;
+        }
+        int64_t ri = adb_c_seg_find_pk(seg, id);
+        c->last_stats[4] += 1;
+        if (ri >= 0) {
+            scan_res_reset(1);
+            scan_res_push((uint32_t)ri);
+            cat_buf_append_res(seg, 0);
+            c->last_stats[0] = 1;
+            return g_cat_buf ? g_cat_buf : "";
+        }
+    }
+    return g_cat_buf ? g_cat_buf : "";
+}
+
+const char* adb_c_cat_query_tenant_ts(void* cp, int64_t tenant, int64_t lo, int64_t hi, int64_t k) {
+    adb_catalog* c = (adb_catalog*)cp;
+    cat_buf_reset();
+    if (!c || c->magic != ADB_CAT_MAGIC) return "";
+    memset(c->last_stats, 0, sizeof(c->last_stats));
+    if (c->len > 0) c->last_stats[5] = c->entries[c->len - 1].seg_id;
+    int64_t got = 0;
+    if (c->delta && c->delta->nrows > 0 && got < k) {
+        int64_t n = adb_c_seg_scan_and2_eq_range(c->delta, COL_TENANT, tenant, "", COL_TS, lo, hi);
+        c->last_stats[4] += g_last_scanned;
+        if (n > 0) {
+            int64_t take = adb_c_res_slice(k - got, 1);
+            cat_buf_append_res(c->delta, 0);
+            got += take;
+        }
+    }
+    for (int64_t i = (int64_t)c->len - 1; i >= 0 && got < k; i--) {
+        adb_cat_entry* e = &c->entries[i];
+        adb_segment* seg = e->seg;
+        if (seg->nrows == 0) continue;
+        if (tenant < seg->zm_min[COL_TENANT] || tenant > seg->zm_max[COL_TENANT] ||
+            hi < seg->zm_min[COL_TS] || lo > seg->zm_max[COL_TS]) {
+            c->last_stats[1] += 1;
+            continue;
+        }
+        int64_t n = 0;
+        if (e->hidx[COL_TENANT]) {
+            n = adb_c_hidx_lookup_eq_range(e->hidx[COL_TENANT], seg, tenant, "", COL_TS, lo, hi);
+            c->last_stats[2] += 1;
+        } else {
+            n = adb_c_seg_scan_and2_eq_range(seg, COL_TENANT, tenant, "", COL_TS, lo, hi);
+            c->last_stats[3] += 1;
+        }
+        c->last_stats[4] += g_last_scanned;
+        if (n > 0) {
+            int64_t take = adb_c_res_slice(k - got, 1);
+            cat_buf_append_res(seg, 0);
+            got += take;
+        }
+    }
+    c->last_stats[0] = got;
+    return g_cat_buf ? g_cat_buf : "";
+}
+
+const char* adb_c_cat_query_incident(void* cp, int64_t tenant, int64_t status, const char* tag, int64_t ts_lo, int64_t k) {
+    adb_catalog* c = (adb_catalog*)cp;
+    cat_buf_reset();
+    if (!c || c->magic != ADB_CAT_MAGIC) return "";
+    memset(c->last_stats, 0, sizeof(c->last_stats));
+    if (c->len > 0) c->last_stats[5] = c->entries[c->len - 1].seg_id;
+    int64_t got = 0;
+    if (c->delta && c->delta->nrows > 0 && got < k) {
+        int64_t n = adb_c_seg_scan_and4(c->delta, COL_TENANT, tenant, COL_STATUS, status, COL_TAG, tag, COL_TS, ts_lo);
+        c->last_stats[4] += g_last_scanned;
+        if (n > 0) {
+            int64_t take = adb_c_res_slice(k - got, 1);
+            cat_buf_append_res(c->delta, 1);
+            got += take;
+        }
+    }
+    for (int64_t i = (int64_t)c->len - 1; i >= 0 && got < k; i--) {
+        adb_cat_entry* e = &c->entries[i];
+        adb_segment* seg = e->seg;
+        if (seg->nrows == 0) continue;
+        if (tenant < seg->zm_min[COL_TENANT] || tenant > seg->zm_max[COL_TENANT] ||
+            status < seg->zm_min[COL_STATUS] || status > seg->zm_max[COL_STATUS] ||
+            ts_lo > seg->zm_max[COL_TS]) {
+            c->last_stats[1] += 1;
+            continue;
+        }
+        adb_hash_index* h = e->hidx[COL_TENANT] ? e->hidx[COL_TENANT]
+                          : e->hidx[COL_TAG]    ? e->hidx[COL_TAG]
+                          : e->hidx[COL_STATUS];
+        int64_t n = 0;
+        if (h) {
+            n = adb_c_hidx_filter_and4(h, seg, COL_TENANT, tenant, COL_STATUS, status, COL_TAG, tag, COL_TS, ts_lo);
+            c->last_stats[2] += 1;
+        } else {
+            n = adb_c_seg_scan_and4(seg, COL_TENANT, tenant, COL_STATUS, status, COL_TAG, tag, COL_TS, ts_lo);
+            c->last_stats[3] += 1;
+        }
+        c->last_stats[4] += g_last_scanned;
+        if (n > 0) {
+            int64_t take = adb_c_res_slice(k - got, 1);
+            cat_buf_append_res(seg, 1);
+            got += take;
+        }
+    }
+    c->last_stats[0] = got;
+    return g_cat_buf ? g_cat_buf : "";
+}
+
+int64_t adb_c_cat_agg_status(void* cp, int64_t ts_lo, int64_t ts_hi, int64_t amt_lo, int64_t s1, int64_t s2) {
+    adb_catalog* c = (adb_catalog*)cp;
+    memset(g_agg_out, 0, sizeof(g_agg_out));
+    if (!c || c->magic != ADB_CAT_MAGIC) return 0;
+    memset(c->last_stats, 0, sizeof(c->last_stats));
+    int64_t tc1 = 0, tsum1 = 0, tc2 = 0, tsum2 = 0, tsc = 0;
+    for (uint32_t i = 0; i < c->len; i++) {
+        adb_segment* seg = c->entries[i].seg;
+        if (seg->nrows == 0) continue;
+        if (ts_lo > seg->zm_max[COL_TS] || ts_hi < seg->zm_min[COL_TS] || amt_lo > seg->zm_max[COL_AMOUNT]) {
+            c->last_stats[1] += 1;
+            continue;
+        }
+        c->last_stats[5] = c->entries[i].seg_id;
+        adb_c_seg_agg_status(seg, ts_lo, ts_hi, amt_lo, s1, s2);
+        tc1 += g_agg_out[0]; tsum1 += g_agg_out[1];
+        tc2 += g_agg_out[2]; tsum2 += g_agg_out[3];
+        tsc += g_agg_out[4];
+        if (c->entries[i].crack[COL_AMOUNT]) c->last_stats[2] += 1;
+        else c->last_stats[3] += 1;
+    }
+    if (c->delta && c->delta->nrows > 0) {
+        adb_c_seg_agg_status(c->delta, ts_lo, ts_hi, amt_lo, s1, s2);
+        tc1 += g_agg_out[0]; tsum1 += g_agg_out[1];
+        tc2 += g_agg_out[2]; tsum2 += g_agg_out[3];
+        tsc += g_agg_out[4];
+    }
+    g_agg_out[0] = tc1; g_agg_out[1] = tsum1;
+    g_agg_out[2] = tc2; g_agg_out[3] = tsum2;
+    g_agg_out[4] = tsc;
+    c->last_stats[4] = tsc;
+    return tsc;
+}
+
+const char* adb_c_cat_query_tag_status(void* cp, const char* tag, int64_t status, int64_t k) {
+    adb_catalog* c = (adb_catalog*)cp;
+    cat_buf_reset();
+    if (!c || c->magic != ADB_CAT_MAGIC) return "";
+    memset(c->last_stats, 0, sizeof(c->last_stats));
+    if (c->len > 0) c->last_stats[5] = c->entries[c->len - 1].seg_id;
+    int64_t got = 0;
+    for (uint32_t i = 0; i < c->len && got < k; i++) {
+        adb_cat_entry* e = &c->entries[i];
+        adb_segment* seg = e->seg;
+        if (seg->nrows == 0) continue;
+        if (status < seg->zm_min[COL_STATUS] || status > seg->zm_max[COL_STATUS]) {
+            c->last_stats[1] += 1;
+            continue;
+        }
+        int64_t n = 0;
+        if (e->hidx[COL_TAG] && e->hidx[COL_STATUS]) {
+            n = adb_c_hidx_intersect2(e->hidx[COL_TAG], e->hidx[COL_STATUS], seg, 0, tag, status, "");
+            c->last_stats[2] += 1;
+        } else if (e->hidx[COL_TAG]) {
+            n = adb_c_hidx_filter_eq_eq(e->hidx[COL_TAG], seg, 0, tag, COL_STATUS, status, "");
+            c->last_stats[2] += 1;
+        } else if (e->hidx[COL_STATUS]) {
+            n = adb_c_hidx_filter_eq_eq(e->hidx[COL_STATUS], seg, status, "", COL_TAG, 0, tag);
+            c->last_stats[2] += 1;
+        } else {
+            n = adb_c_seg_scan_and2_eq_eq(seg, COL_TAG, 0, tag, COL_STATUS, status, "");
+            c->last_stats[3] += 1;
+        }
+        c->last_stats[4] += g_last_scanned;
+        if (n > 0) {
+            int64_t take = adb_c_res_slice(k - got, 0);
+            cat_buf_append_res(seg, 2);
+            got += take;
+        }
+    }
+    if (c->delta && c->delta->nrows > 0 && got < k) {
+        int64_t n = adb_c_seg_scan_and2_eq_eq(c->delta, COL_TAG, 0, tag, COL_STATUS, status, "");
+        c->last_stats[4] += g_last_scanned;
+        if (n > 0) {
+            int64_t take = adb_c_res_slice(k - got, 0);
+            cat_buf_append_res(c->delta, 2);
+            got += take;
+        }
+    }
+    c->last_stats[0] = got;
+    return g_cat_buf ? g_cat_buf : "";
+}
+
+int64_t adb_c_cat_count_status_amt(void* cp, int64_t status, int64_t lo, int64_t hi) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC) return 0;
+    memset(c->last_stats, 0, sizeof(c->last_stats));
+    int64_t total = 0;
+    for (uint32_t i = 0; i < c->len; i++) {
+        adb_cat_entry* e = &c->entries[i];
+        adb_segment* seg = e->seg;
+        if (seg->nrows == 0) continue;
+        if (status < seg->zm_min[COL_STATUS] || status > seg->zm_max[COL_STATUS] ||
+            hi < seg->zm_min[COL_AMOUNT] || lo > seg->zm_max[COL_AMOUNT]) {
+            c->last_stats[1] += 1;
+            continue;
+        }
+        c->last_stats[5] = e->seg_id;
+        if (e->hidx[COL_STATUS]) {
+            total += adb_c_hidx_count_eq_range(e->hidx[COL_STATUS], seg, status, "", COL_AMOUNT, lo, hi);
+            c->last_stats[2] += 1;
+        } else {
+            total += adb_c_seg_count_and2_eq_range(seg, COL_STATUS, status, "", COL_AMOUNT, lo, hi);
+            c->last_stats[3] += 1;
+        }
+        c->last_stats[4] += g_last_scanned;
+    }
+    if (c->delta && c->delta->nrows > 0) {
+        total += adb_c_seg_count_and2_eq_range(c->delta, COL_STATUS, status, "", COL_AMOUNT, lo, hi);
+        c->last_stats[4] += g_last_scanned;
+    }
+    c->last_stats[0] = total;
+    return total;
+}
+
+
+/* --- v2-3 Single-FFI-call Line-Protocol Data-Plane Executor (Control Plane stays 100% in Aura) --- */
+
+void adb_c_cat_config(void* cp, int64_t adaptive_on, int64_t win_size) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC) return;
+    c->adaptive_on = adaptive_on ? 1 : 0;
+    c->win_size = (win_size > 0) ? win_size : 20;
+    c->win_queries = 0;
+}
+
+int64_t adb_c_cat_should_decide(void* cp) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC || !c->adaptive_on) return 0;
+    if (c->win_queries < c->win_size) return 0;
+    int64_t max_unidx = 0;
+    for (int t = 1; t <= 6; t++) {
+        if (c->win_unidx_cnt[t] > max_unidx) max_unidx = c->win_unidx_cnt[t];
+    }
+    if (max_unidx < 3) {
+        /* Converged steady state: reset window in C without stalling hot path */
+        c->win_queries = 0;
+        for (int t = 1; t <= 6; t++) { c->win_unidx_cnt[t] = 0; c->win_tot_cnt[t] = 0; }
+        return 0;
+    }
+    return 1;
+}
+
+int64_t adb_c_cat_take_cum_stat(void* cp, int64_t idx) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC || idx < 0 || idx > 5) return 0;
+    int64_t v = c->cum_stats[idx];
+    c->cum_stats[idx] = 0;
+    return v;
+}
+
+/* Returns winning template id (1..6) with highest unindexed scan count in current window, or 0 */
+int64_t adb_c_cat_take_win_top(void* cp, int64_t* out_cnt) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC) return 0;
+    int64_t best_t = 0, best_c = 0;
+    for (int t = 1; t <= 6; t++) {
+        if (c->win_unidx_cnt[t] > best_c) { best_c = c->win_unidx_cnt[t]; best_t = t; }
+        c->win_unidx_cnt[t] = 0;
+        c->win_tot_cnt[t] = 0;
+    }
+    c->win_queries = 0;
+    if (out_cnt) *out_cnt = best_c;
+    return best_t;
+}
+
+static int64_t g_last_win_cnt = 0;
+int64_t adb_c_cat_take_win_top_tpl(void* cp) {
+    g_last_win_cnt = 0;
+    return adb_c_cat_take_win_top(cp, &g_last_win_cnt);
+}
+int64_t adb_c_cat_last_win_cnt(void) { return g_last_win_cnt; }
+int64_t adb_c_cat_win_hot_sid(void* cp) {
+    adb_catalog* c = (adb_catalog*)cp;
+    return (c && c->magic == ADB_CAT_MAGIC) ? c->win_hot_sid : 0;
+}
+int64_t adb_c_cat_sample_arg(void* cp, int64_t i) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC || i < 0 || i > 4) return 0;
+    return c->last_sample_args[i];
+}
+const char* adb_c_cat_sample_tag(void* cp) {
+    adb_catalog* c = (adb_catalog*)cp;
+    return (c && c->magic == ADB_CAT_MAGIC) ? c->last_sample_tag : "web";
+}
+
+static void cat_record_q(adb_catalog* c, int tpl, int64_t a0, int64_t a1, int64_t a2, int64_t a3, const char* tag) {
+    c->cum_stats[0] += 1;                  /* queries */
+    c->cum_stats[1] += c->last_stats[1];   /* zm_ex */
+    c->cum_stats[2] += c->last_stats[2];   /* idx_hits */
+    c->cum_stats[3] += c->last_stats[3];   /* unidx */
+    c->cum_stats[4] += c->last_stats[4];   /* rows_sc */
+    if (c->last_stats[5] > 0) c->win_hot_sid = c->last_stats[5];
+    if (c->adaptive_on) {
+        c->win_queries++;
+        c->win_tot_cnt[tpl]++;
+        int used_idx = (c->last_stats[2] > 0 || c->last_stats[3] == 0);
+        if (!used_idx) {
+            c->win_unidx_cnt[tpl]++;
+            c->last_sample_args[0] = a0; c->last_sample_args[1] = a1;
+            c->last_sample_args[2] = a2; c->last_sample_args[3] = a3;
+            if (tag) {
+                strncpy(c->last_sample_tag, tag, sizeof(c->last_sample_tag) - 1);
+                c->last_sample_tag[sizeof(c->last_sample_tag) - 1] = '\0';
+            }
+        }
+    }
+}
+
+static char*  g_resp_buf = NULL;
+static size_t g_resp_cap = 0;
+
+static const char* make_rows_resp(int64_t nrows, const char* body) {
+    size_t blen = body ? strlen(body) : 0;
+    size_t need = blen + 64;
+    if (need > g_resp_cap) {
+        size_t ncap = g_resp_cap ? g_resp_cap * 2 : 32768;
+        while (ncap < need) ncap *= 2;
+        char* nb = (char*)realloc(g_resp_buf, ncap);
+        if (!nb) return "ROWS\t0\n";
+        g_resp_buf = nb;
+        g_resp_cap = ncap;
+    }
+    int h = snprintf(g_resp_buf, g_resp_cap, "ROWS\t%lld\n", (long long)nrows);
+    if (blen > 0) memcpy(g_resp_buf + h, body, blen);
+    g_resp_buf[h + blen] = '\0';
+    return g_resp_buf;
+}
+
+/* Executes hot-path query lines in a single FFI call; returns "" if line should be handled by Aura. */
+const char* adb_c_cat_exec_line(void* cp, const char* line) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC || !line) return "";
+    if (strncmp(line, "Q1_PK\t", 6) == 0) {
+        int64_t id = strtoll(line + 6, NULL, 10);
+        const char* body = adb_c_cat_query_pk(c, id);
+        cat_record_q(c, 1, id, 0, 0, 0, NULL);
+        return make_rows_resp(c->last_stats[0], body);
+    }
+    if (strncmp(line, "Q1_TENANT_TS\t", 13) == 0) {
+        char* e = NULL;
+        int64_t ten = strtoll(line + 13, &e, 10);
+        int64_t lo = (*e == '\t') ? strtoll(e + 1, &e, 10) : 0;
+        int64_t hi = (*e == '\t') ? strtoll(e + 1, &e, 10) : 0;
+        const char* body = adb_c_cat_query_tenant_ts(c, ten, lo, hi, 50);
+        cat_record_q(c, 2, ten, lo, hi, 0, NULL);
+        return make_rows_resp(c->last_stats[0], body);
+    }
+    if (strncmp(line, "Q2_INCIDENT\t", 12) == 0) {
+        char* e = NULL;
+        int64_t ten = strtoll(line + 12, &e, 10);
+        int64_t st = (*e == '\t') ? strtoll(e + 1, &e, 10) : 0;
+        const char* t0 = (*e == '\t') ? (e + 1) : "";
+        const char* t1 = strchr(t0, '\t');
+        char tag[64];
+        size_t tlen = t1 ? (size_t)(t1 - t0) : strlen(t0);
+        if (tlen >= sizeof(tag)) tlen = sizeof(tag) - 1;
+        memcpy(tag, t0, tlen); tag[tlen] = '\0';
+        int64_t ts_lo = t1 ? strtoll(t1 + 1, NULL, 10) : 0;
+        const char* body = adb_c_cat_query_incident(c, ten, st, tag, ts_lo, 100);
+        cat_record_q(c, 3, ten, st, ts_lo, 0, tag);
+        return make_rows_resp(c->last_stats[0], body);
+    }
+    if (strncmp(line, "Q3_RISK_AGG\t", 12) == 0) {
+        char* e = NULL;
+        int64_t lo = strtoll(line + 12, &e, 10);
+        int64_t hi = (*e == '\t') ? strtoll(e + 1, &e, 10) : 0;
+        int64_t amt = (*e == '\t') ? strtoll(e + 1, &e, 10) : 0;
+        int64_t s1 = (*e == '\t') ? strtoll(e + 1, &e, 10) : 2;
+        int64_t s2 = (*e == '\t') ? strtoll(e + 1, &e, 10) : 3;
+        adb_c_cat_agg_status(c, lo, hi, amt, s1, s2);
+        cat_record_q(c, 4, lo, hi, amt, 0, NULL);
+        char b[256];
+        int nr = 0, pos = 0;
+        int64_t c1 = g_agg_out[0], sum1 = g_agg_out[1], c2 = g_agg_out[2], sum2 = g_agg_out[3];
+        if (s1 <= s2) {
+            if (c1 > 0) { pos += snprintf(b + pos, sizeof(b) - (size_t)pos, "%lld\t%lld\t%lld\n", (long long)s1, (long long)c1, (long long)sum1); nr++; }
+            if (c2 > 0 && s2 != s1) { pos += snprintf(b + pos, sizeof(b) - (size_t)pos, "%lld\t%lld\t%lld\n", (long long)s2, (long long)c2, (long long)sum2); nr++; }
+        } else {
+            if (c2 > 0) { pos += snprintf(b + pos, sizeof(b) - (size_t)pos, "%lld\t%lld\t%lld\n", (long long)s2, (long long)c2, (long long)sum2); nr++; }
+            if (c1 > 0) { pos += snprintf(b + pos, sizeof(b) - (size_t)pos, "%lld\t%lld\t%lld\n", (long long)s1, (long long)c1, (long long)sum1); nr++; }
+        }
+        b[pos] = '\0';
+        return make_rows_resp(nr, b);
+    }
+    if (strncmp(line, "Q4_TAG_STATUS\t", 14) == 0) {
+        const char* t0 = line + 14;
+        const char* t1 = strchr(t0, '\t');
+        char tag[64];
+        size_t tlen = t1 ? (size_t)(t1 - t0) : strlen(t0);
+        if (tlen >= sizeof(tag)) tlen = sizeof(tag) - 1;
+        memcpy(tag, t0, tlen); tag[tlen] = '\0';
+        int64_t st = t1 ? strtoll(t1 + 1, NULL, 10) : 0;
+        const char* body = adb_c_cat_query_tag_status(c, tag, st, 100);
+        cat_record_q(c, 5, st, 0, 0, 0, tag);
+        return make_rows_resp(c->last_stats[0], body);
+    }
+    if (strncmp(line, "Q4_STATUS_AMT\t", 14) == 0) {
+        char* e = NULL;
+        int64_t st = strtoll(line + 14, &e, 10);
+        int64_t lo = (*e == '\t') ? strtoll(e + 1, &e, 10) : 0;
+        int64_t hi = (*e == '\t') ? strtoll(e + 1, &e, 10) : 0;
+        int64_t tot = adb_c_cat_count_status_amt(c, st, lo, hi);
+        cat_record_q(c, 6, st, lo, hi, 0, NULL);
+        char b[64];
+        snprintf(b, sizeof(b), "%lld\n", (long long)tot);
+        return make_rows_resp(1, b);
+    }
+    return "";
 }

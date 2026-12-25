@@ -12,7 +12,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Aura
         run: |
-          curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/scripts/install.sh | sh
+          set -o pipefail
+          curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Build C11 native extension
         run: |
@@ -33,3 +34,4 @@ jobs:
           aura --quiet --preset dev --grant ffi tests/w1_1_local_index_test.aura
           aura --quiet --preset dev --grant ffi tests/w1_2_adaptive_rebind_test.aura
           aura --quiet --preset dev --grant ffi tests/w2_1_cracking_budget_gc_test.aura
+          aura --quiet --preset dev --grant ffi tests/v2_3_native_index_crack_test.aura

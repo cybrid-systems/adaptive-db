@@ -1,0 +1,125 @@
+; tests/v2_3_native_index_crack_test.aura — v2-3 Native Hash/Inverted/Ordered/Cracking + 20% hard budget & C heap free
+(require "std/fs" all:)
+(require "std/io" all:)
+(require "db" all:)
+(require "storage/schema" all:)
+(require "storage/segment" all:)
+(require "storage/catalog" all:)
+(require "index/local" all:)
+(require "index/crack" all:)
+
+(define (check cond msg)
+  (when (not cond)
+    (display "FAIL: ") (display msg) (newline)
+    (error msg)))
+
+(define (merge-by-id a b)
+  (let loop ((x a) (y b) (acc '()))
+    (cond ((null? x) (append (reverse acc) y))
+          ((null? y) (append (reverse acc) x))
+          ((< (row-id (car x)) (row-id (car y))) (loop (cdr x) y (cons (car x) acc)))
+          (else (loop x (cdr y) (cons (car y) acc))))))
+
+(define (sort-by-id xs)
+  (if (or (null? xs) (null? (cdr xs)))
+      xs
+      (let loop ((slow xs) (fast xs) (left '()))
+        (if (or (null? fast) (null? (cdr fast)))
+            (merge-by-id (sort-by-id (reverse left)) (sort-by-id slow))
+            (loop (cdr slow) (cdr (cdr fast)) (cons (car slow) left))))))
+
+;; Build 5000-row deterministic CSV
+(define csv-path "/tmp/adb_v2_3_test.csv")
+(define tags-arr (vector "web" "ios" "android" "api" "batch" "email"))
+(define N 5000)
+(let ((p (open-output-string)))
+  (write-string "id,ts,tenant_id,status,amount,tag\n" p)
+  (let loop ((i 1))
+    (when (<= i N)
+      (define ts (+ 1700000000000 (* i 10)))
+      (define ten (+ 1 (modulo i 50)))
+      (define st (modulo i 5))
+      (define amt (* (+ 1 (modulo (* i 73) 1000)) 10))
+      (define tg (vector-ref tags-arr (modulo i 6)))
+      (write-string (number->string i) p) (write-string "," p)
+      (write-string (number->string ts) p) (write-string "," p)
+      (write-string (number->string ten) p) (write-string "," p)
+      (write-string (number->string st) p) (write-string "," p)
+      (write-string (number->string amt) p) (write-string "," p)
+      (write-string tg p) (write-string "\n" p)
+      (loop (+ i 1))))
+  (file-write csv-path (get-output-string p)))
+
+(define db (db-open ":memory:"))
+(db-load-csv! db csv-path)
+(db-freeze-delta! db)
+(define seg (car (catalog-segments (db-catalog db))))
+(define sid (segment-id seg))
+
+;; Build native Hash (tenant_id), Inverted (tag), Ordered (status), Cracking (amount)
+(db-build-index-sync db sid "tenant_id" 'hash)
+(db-build-index-sync db sid "tag" 'inverted)
+(db-build-index-sync db sid "status" 'ordered)
+(db-build-index-sync db sid "amount" 'crack)
+
+(check (> (db-index-memory-bytes db) 0) "index bytes > 0")
+
+;; Differential correctness against full-scan reference across all indexed paths
+(define preds
+  (list
+    '(eq "tenant_id" 17)
+    '(eq "tag" "android")
+    '(eq "status" 3)
+    '(range "amount" 2000 3500)
+    '(ge "amount" 8500)
+    '(le "amount" 1500)
+    '(range "amount" 2500 3000)
+    '(and (eq "tenant_id" 12) (range "ts" 1700000005000 1700000030000))
+    '(and (eq "tag" "web") (range "ts" 1700000010000 1700000040000))
+    '(and (eq "tenant_id" 6) (eq "tag" "web"))
+    '(and (eq "tenant_id" 5) (eq "status" 0) (eq "tag" "batch") (ge "ts" 1700000010000))
+    '(and (eq "status" 2) (ge "amount" 7000))))
+
+(for-each
+  (lambda (pred)
+    (define r-idx (sort-by-id (db-query-indexed-fast db pred)))
+    (define r-ref (sort-by-id (db-scan-all-pred db pred)))
+    (check (equal? r-idx r-ref) "indexed vs full-scan mismatch")
+    (define c-idx (db-count db pred))
+    (check (= c-idx (length r-ref)) "count vs full-scan len mismatch"))
+  preds)
+
+;; Verify Database Cracking actually partitioned bounds
+(define crack-idx (hash-ref (segment-indexes seg) (local-index-key "amount" 'crack)))
+(check (>= (crack-bounds-count crack-idx) 4) "crack bounds grew")
+
+;; Verify repeated build/drop cycles release index bytes cleanly back to 0
+(let loop ((k 0))
+  (when (< k 10)
+    (db-drop-index db sid "tenant_id" 'hash)
+    (db-build-index-sync db sid "tenant_id" 'hash)
+    (loop (+ k 1))))
+
+(db-drop-index db sid "tenant_id" 'hash)
+(db-drop-index db sid "tag" 'inverted)
+(db-drop-index db sid "status" 'ordered)
+(db-drop-index db sid "amount" 'crack)
+(check (= (db-index-memory-bytes db) 0) "all index bytes freed to 0")
+
+;; Adaptive 20% hard budget enforcement test
+(define db2 (db-open ":memory:"))
+(db-set-adaptive! db2 #t)
+(db-set-budget-ratio! db2 0.20)
+(db-load-csv! db2 csv-path)
+(db-freeze-delta! db2)
+(let loop ((i 0))
+  (when (< i 40)
+    (db-query db2 '(and (eq "tenant_id" 7) (range "ts" 1700000005000 1700000025000)))
+    (loop (+ i 1))))
+(check (<= (db-index-memory-bytes db2)
+           (inexact->exact (floor (* 0.20 (db-data-memory-bytes db2)))))
+       "index memory strictly <= 20% hard budget")
+
+(db-close db)
+(db-close db2)
+(display "OK") (newline)

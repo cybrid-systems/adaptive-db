@@ -1,7 +1,7 @@
 ; index/builder.aura — background Fiber async index builder + atomic pointer publish
 ; (require "index/builder" all:)
 
-(export builder-new builder-start! builder-stop!
+(export builder-new builder-start! builder-stop! builder-attach-native-cat!
         builder-register-segment!
         builder-enqueue! builder-wait-idle!
         builder-publish-index! builder-drop-index!
@@ -10,6 +10,8 @@
 
 (require "storage/segment" all:)
 (require "index/local" all:)
+(require "storage/schema" all:)
+(require "native/native" all:)
 
 (define (hash-copy-with h key val)
   (define nh (make-hash))
@@ -31,19 +33,52 @@
       (loop (cdr ks))))
   nh)
 
+
+(define (bld-col->idx col)
+  (cond ((string=? col "id") COL-ID)
+        ((string=? col "ts") COL-TS)
+        ((string=? col "tenant_id") COL-TENANT)
+        ((string=? col "status") COL-STATUS)
+        ((string=? col "amount") COL-AMOUNT)
+        ((string=? col "tag") COL-TAG)
+        (else #f)))
+
+(define (builder-attach-native-cat! seg ncat)
+  (hash-set! seg "_native_cat" ncat)
+  #t)
+
 (define (builder-publish-index! seg col kind idx)
   (define key (local-index-key col kind))
   (define old-map (segment-indexes seg))
   (define new-map (hash-copy-with old-map key idx))
   (segment-set-indexes! seg new-map)
+  (let ((ncat (hash-ref seg "_native_cat" #f))
+        (ci (bld-col->idx col))
+        (payload (vector-ref idx 2)))
+    (when (and ncat ci (vector? payload) (= (vector-length payload) 2))
+      (let ((tag (vector-ref payload 0))
+            (h (vector-ref payload 1)))
+        (cond
+          ((eq? tag 'native-hidx)
+           (adb-cat-set-hidx! ncat (segment-id seg) ci h))
+          ((eq? tag 'native)
+           (adb-cat-set-crack! ncat (segment-id seg) ci h))))))
   #t)
 
 (define (builder-drop-index! seg col kind)
   (define key (local-index-key col kind))
   (define old-map (segment-indexes seg))
-  (if (hash-ref old-map key #f)
-      (let ((new-map (hash-copy-without old-map key)))
+  (define old-idx (hash-ref old-map key #f))
+  (if old-idx
+      (let ((new-map (hash-copy-without old-map key))
+            (ncat (hash-ref seg "_native_cat" #f))
+            (ci (bld-col->idx col)))
+        (when (and ncat ci)
+          (if (eq? kind 'crack)
+              (adb-cat-drop-crack! ncat (segment-id seg) ci)
+              (adb-cat-drop-hidx! ncat (segment-id seg) ci)))
         (segment-set-indexes! seg new-map)
+        (local-index-free! old-idx)
         #t)
       #f))
 
