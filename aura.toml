@@ -18,6 +18,7 @@ exports = [
   "adaptive-db/index/zonemap",
   "adaptive-db/index/local",
   "adaptive-db/index/builder",
+  "adaptive-db/index/crack",
   "adaptive-db/control/observe",
   "adaptive-db/control/specialize",
   "adaptive-db/control/decide",

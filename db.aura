@@ -11,6 +11,7 @@
         db-index-memory-bytes db-data-memory-bytes
         db-set-adaptive! db-adaptive? db-observer db-specializer
         db-decision-log db-rebind-log db-tick-adaptive!
+        db-set-budget-ratio! db-pin-index! db-churn-counts
         make-row)
 
 (require "std/fs" all:)
@@ -34,7 +35,7 @@
 ;; 4: segments_created
 ;; 5: index_hits
 (define (make-counts)
-  (vector 0 0 0 0 0 0))
+  (vector 0 0 0 0 0 0 0))
 
 (define (db-open path)
   (define db (make-hash))
@@ -67,6 +68,9 @@
 (define (db-adaptive? db) (hash-ref db "_adaptive"))
 (define (db-decision-log db) (decider-log (hash-ref db "_decider")))
 (define (db-rebind-log db) (specializer-log (hash-ref db "_specializer")))
+(define (db-set-budget-ratio! db r) (decider-set-budget-ratio! (hash-ref db "_decider") r) db)
+(define (db-pin-index! db seg-id col kind) (decider-pin! (hash-ref db "_decider") seg-id col kind))
+(define (db-churn-counts db) (decider-churn-counts (hash-ref db "_decider")))
 
 (define (db-set-adaptive! db on?)
   (hash-set! db "_adaptive" (if on? #t #f))
@@ -211,6 +215,7 @@
                   (vector-set! cnts 1 (+ (vector-ref cnts 1) idx-scanned)))
                 (begin
                   (define scanned (segment-scan seg pred collect))
+                  (vector-set! cnts 6 (+ (vector-ref cnts 6) 1))
                   (vector-set! cnts 1 (+ (vector-ref cnts 1) scanned))))
             (loop (cdr segs))))))
   (define delta (catalog-delta cat))
@@ -255,10 +260,10 @@
   (if (not (hash-ref db "_adaptive"))
       (db-query-generic db pred)
       (let* ((sc0 (vector-ref cnts 1))
-             (ih0 (vector-ref cnts 5))
+             (us0 (vector-ref cnts 6))
              (res (specializer-route-call (hash-ref db "_specializer") db pred db-query-generic db-query-indexed-fast))
              (scanned (- (vector-ref cnts 1) sc0))
-             (used-idx (> (vector-ref cnts 5) ih0))
+             (used-idx (= (vector-ref cnts 6) us0))
              (obs (hash-ref db "_observer"))
              (segs (catalog-segments (hash-ref db "catalog")))
              (hot-sid (if (null? segs) #f (segment-id (car (reverse segs))))))

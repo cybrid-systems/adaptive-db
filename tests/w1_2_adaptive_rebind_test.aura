@@ -36,7 +36,7 @@
 
 ;; Run Phase 2 workload queries to trigger automatic index build + mutate:rebind
 (let loop ((k 1))
-  (when (<= k 15)
+  (when (<= k 25)
     (define p (list 'and (list 'eq "tenant_id" (+ 1 (modulo (* k 11) 100)))
                          (list 'eq "status" (modulo k 5))))
     (define got (db-query db p))

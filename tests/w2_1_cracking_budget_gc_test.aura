@@ -1,0 +1,134 @@
+; W2-1 Database Cracking + 20% hard memory budget + hysteresis/LRU cold index GC
+(require "db" all:)
+(require "storage/schema" all:)
+(require "storage/segment" all:)
+(require "storage/catalog" all:)
+(require "index/crack" all:)
+(require "control/observe" all:)
+
+(define (check c msg) (when (not c) (error msg)))
+
+(define db (db-open ":memory:"))
+(define N 4000)
+(define (mk i)
+  (make-row i (+ 1700000000000 i) (+ 1 (modulo (* i 7) 100))
+            (modulo i 5) (modulo (* i 97) 10000)
+            (vector-ref TAGS (modulo i TAG-COUNT))))
+
+(let loop ((i 1)) (when (<= i 2000) (db-insert db (mk i)) (loop (+ i 1))))
+(db-freeze-delta! db)
+(let loop ((i 2001)) (when (<= i N) (db-insert db (mk i)) (loop (+ i 1))))
+(db-freeze-delta! db)
+
+(define segs (catalog-segments (db-catalog db)))
+(define s1 (segment-id (car segs)))
+(define s2 (segment-id (cadr segs)))
+
+;; 1. Database Cracking on amount: hot range scanned rows drop >= 50% after cracking, exact differential match
+(db-build-index-sync db s1 "amount" 'crack)
+(db-build-index-sync db s2 "amount" 'crack)
+
+(define hot-rng (list 'range "amount" 8000 8500))
+(define sc0 (hash-ref (db-stats db) "rows_scanned"))
+(define r1 (db-query db hot-rng))
+(define sc1 (hash-ref (db-stats db) "rows_scanned"))
+(define first-scan (- sc1 sc0))
+(check (equal? r1 (db-scan-all-pred db hot-rng)) "crack 1st query matches ref")
+
+;; Subsequent queries on same/overlapping hot range visit dramatically fewer rows
+(define r2 (db-query db (list 'range "amount" 8100 8400)))
+(check (equal? r2 (db-scan-all-pred db (list 'range "amount" 8100 8400))) "crack sub-range matches ref")
+
+(define sc2 (hash-ref (db-stats db) "rows_scanned"))
+(define r3 (db-query db hot-rng))
+(define sc3 (hash-ref (db-stats db) "rows_scanned"))
+(define later-scan (- sc3 sc2))
+(check (equal? r3 r1) "crack repeat query matches")
+(check (<= (* later-scan 2) first-scan) "crack hot range visits <= 50% of first query")
+(check (equal? (db-query db (list 'ge "amount" 9000)) (db-scan-all-pred db (list 'ge "amount" 9000))) "crack ge matches ref")
+(check (equal? (db-query db (list 'le "amount" 500)) (db-scan-all-pred db (list 'le "amount" 500))) "crack le matches ref")
+
+;; Drop crack indexes and run full 4-phase adaptive budget + cold GC + oscillation test
+(db-drop-index db s1 "amount" 'crack)
+(db-drop-index db s2 "amount" 'crack)
+
+(db-set-adaptive! db #t)
+(db-set-budget-ratio! db 0.20)
+(observer-set-window-size! (db-observer db) 8)
+
+(define (assert-budget! label)
+  (db-wait-index-builder! db)
+  (define imem (db-index-memory-bytes db))
+  (define dmem (db-data-memory-bytes db))
+  (define cap (inexact->exact (floor (* 0.20 dmem))))
+  (when (> imem cap)
+    (error (string-append "budget exceeded at " label))))
+
+;; Phase 2: tenant_id + status queries (2 windows -> shadow trial then promote)
+(let loop ((k 1))
+  (when (<= k 18)
+    (define p (list 'and (list 'eq "tenant_id" 7) (list 'eq "status" 3)))
+    (check (equal? (db-query db p) (db-scan-all-pred db p)) "p2 diff")
+    (assert-budget! "phase2")
+    (loop (+ k 1))))
+(check (> (db-index-memory-bytes db) 0) "p2 built indexes")
+
+;; Phase 3: shift to amount range queries -> triggers cracking + cold GC of Phase 2 indexes
+(let loop ((k 1))
+  (when (<= k 26)
+    (define p (list 'range "amount" 7000 7500))
+    (check (equal? (db-query db p) (db-scan-all-pred db p)) "p3 diff")
+    (assert-budget! "phase3")
+    (loop (+ k 1))))
+
+;; Verify at least one cold/budget eviction occurred in decision log
+(define evictions
+  (let loop ((ls (db-decision-log db)) (c 0))
+    (if (null? ls)
+        c
+        (let ((act (hash-ref (car ls) "action" "")))
+          (loop (cdr ls)
+                (if (or (string=? act "evict-cold") (string=? act "evict-budget"))
+                    (+ c 1)
+                    c))))))
+(check (>= evictions 1) "cold or budget eviction occurred on phase shift")
+
+;; Oscillation test: alternate two predicates rapidly -> cooldown prevents thrashing (<= 2 churns/index)
+(define db2 (db-open ":memory:"))
+(let loop ((i 1)) (when (<= i 1000) (db-insert db2 (mk i)) (loop (+ i 1))))
+(db-freeze-delta! db2)
+(db-set-adaptive! db2 #t)
+(db-set-budget-ratio! db2 0.20)
+(observer-set-window-size! (db-observer db2) 6)
+(let loop ((k 0))
+  (when (< k 24)
+    (define p (if (< (modulo k 12) 6)
+                  (list 'eq "tenant_id" 7)
+                  (list 'range "amount" 5000 5500)))
+    (db-query db2 p)
+    (db-wait-index-builder! db2)
+    (check (<= (db-index-memory-bytes db2)
+               (inexact->exact (floor (* 0.20 (db-data-memory-bytes db2)))))
+           "oscillation budget <= 20%")
+    (loop (+ k 1))))
+(define churn (db-churn-counts db2))
+(let loop ((ks (hash-keys churn)))
+  (when (not (null? ks))
+    (check (<= (hash-ref churn (car ks) 0) 2) "oscillation churn <= 2 per index")
+    (loop (cdr ks))))
+
+;; Pinned index must NOT be evicted under phase shift / budget GC
+(db-build-index-sync db2 (segment-id (car (catalog-segments (db-catalog db2)))) "tenant_id" 'hash)
+(define pin-sid (segment-id (car (catalog-segments (db-catalog db2)))))
+(db-pin-index! db2 pin-sid "tenant_id" 'hash)
+(let loop ((k 1))
+  (when (<= k 20)
+    (db-query db2 (list 'range "amount" 2000 2500))
+    (db-wait-index-builder! db2)
+    (loop (+ k 1))))
+(check (hash-ref (segment-indexes (car (catalog-segments (db-catalog db2)))) "tenant_id:hash" #f)
+       "pinned index preserved across phase shift")
+
+(db-close db2)
+(db-close db)
+(display "ok") (newline)
