@@ -1,0 +1,123 @@
+; index/builder.aura — background Fiber async index builder + atomic pointer publish
+; (require "index/builder" all:)
+
+(export builder-new builder-start! builder-stop!
+        builder-register-segment!
+        builder-enqueue! builder-wait-idle!
+        builder-publish-index! builder-drop-index!
+        builder-pending-count builder-completed-count
+        segment-index-bytes-total)
+
+(require "storage/segment" all:)
+(require "index/local" all:)
+
+;; Copy-on-write immutable map update so concurrent readers holding an old
+;; segment-indexes reference never observe partial mutation.
+(define (hash-copy-with h key val)
+  (define nh (make-hash))
+  (let loop ((ks (hash-keys h)))
+    (when (not (null? ks))
+      (let ((k (car ks)))
+        (hash-set! nh k (hash-ref h k)))
+      (loop (cdr ks))))
+  (hash-set! nh key val)
+  nh)
+
+(define (hash-copy-without h key)
+  (define nh (make-hash))
+  (let loop ((ks (hash-keys h)))
+    (when (not (null? ks))
+      (let ((k (car ks)))
+        (when (not (equal? k key))
+          (hash-set! nh k (hash-ref h k))))
+      (loop (cdr ks))))
+  nh)
+
+(define (builder-publish-index! seg col kind idx)
+  (define key (local-index-key col kind))
+  (define old-map (segment-indexes seg))
+  (define new-map (hash-copy-with old-map key idx))
+  (segment-set-indexes! seg new-map)
+  #t)
+
+(define (builder-drop-index! seg col kind)
+  (define key (local-index-key col kind))
+  (define old-map (segment-indexes seg))
+  (if (hash-ref old-map key #f)
+      (let ((new-map (hash-copy-without old-map key)))
+        (segment-set-indexes! seg new-map)
+        #t)
+      #f))
+
+(define (segment-index-bytes-total seg)
+  (define idx-map (segment-indexes seg))
+  (if (not idx-map)
+      0
+      (let loop ((ks (hash-keys idx-map)) (acc 0))
+        (if (null? ks)
+            acc
+            (let ((idx (hash-ref idx-map (car ks) #f)))
+              (loop (cdr ks)
+                    (+ acc (if (and idx (vector? idx)) (local-index-bytes idx) 0))))))))
+
+;; Builder state vector:
+;;   0: task channel (carries lightweight scalar tuples: (seg-id col kind))
+;;   1: fiber handle (#f if not started)
+;;   2: pending count
+;;   3: completed count
+;;   4: running? (#t/#f)
+;;   5: seg-registry hash (seg-id -> seg reference, shared via closure)
+(define (builder-new)
+  (vector (channel:create 256) #f 0 0 #f (make-vector 4096 #f)))
+
+(define (builder-pending-count b) (vector-ref b 2))
+(define (builder-completed-count b) (vector-ref b 3))
+
+(define (builder-register-segment! b seg)
+  (vector-set! (vector-ref b 5) (segment-id seg) seg)
+  #t)
+
+(define (builder-start! b)
+  (when (not (vector-ref b 4))
+    (vector-set! b 4 #t)
+    (define ch (vector-ref b 0))
+    (define reg (vector-ref b 5))
+    (define f
+      (fiber:spawn
+        (lambda ()
+          (let loop ()
+            (define task (channel:recv ch))
+            (when (and task (not (eq? task 'stop)))
+              (let* ((seg-id (car task))
+                     (col (car (cdr task)))
+                     (kind (car (cdr (cdr task))))
+                     (seg (vector-ref reg seg-id)))
+                (when seg
+                  ;; Build purely from immutable Segment columns, then atomic publish
+                  (define idx (local-index-build seg col kind))
+                  (builder-publish-index! seg col kind idx))
+                (vector-set! b 3 (+ (vector-ref b 3) 1))
+                (vector-set! b 2 (max 0 (- (vector-ref b 2) 1))))
+              (loop))))))
+    (vector-set! b 1 f))
+  b)
+
+(define (builder-enqueue! b seg col kind)
+  (builder-register-segment! b seg)
+  (when (not (vector-ref b 4))
+    (builder-start! b))
+  (vector-set! b 2 (+ (vector-ref b 2) 1))
+  (channel:send (vector-ref b 0) (list (segment-id seg) col kind))
+  #t)
+
+(define (builder-wait-idle! b)
+  (when (vector-ref b 4)
+    (channel:send (vector-ref b 0) 'stop)
+    (define f (vector-ref b 1))
+    (when f (fiber:join f))
+    (vector-set! b 1 #f)
+    (vector-set! b 4 #f))
+  #t)
+
+(define (builder-stop! b)
+  (builder-wait-idle! b))

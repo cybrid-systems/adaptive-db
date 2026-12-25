@@ -5,6 +5,9 @@
         db-scan-all db-scan-all-pred db-stats db-catalog
         db-row-count db-freeze-delta!
         db-checksum
+        db-find-segment db-build-index db-build-index-sync
+        db-drop-index db-want-index! db-wait-index-builder!
+        db-index-memory-bytes db-data-memory-bytes
         make-row)
 
 (require "std/fs" all:)
@@ -14,6 +17,8 @@
 (require "storage/catalog" all:)
 (require "storage/persist" all:)
 (require "index/zonemap" all:)
+(require "index/local" all:)
+(require "index/builder" all:)
 
 ;; Fast counter vector:
 ;; 0: zonemap_excludes
@@ -21,14 +26,17 @@
 ;; 2: queries
 ;; 3: inserts
 ;; 4: segments_created
+;; 5: index_hits
 (define (make-counts)
-  (vector 0 0 0 0 0))
+  (vector 0 0 0 0 0 0))
 
 (define (db-open path)
   (define db (make-hash))
   (hash-set! db "path" path)
   (hash-set! db "closed" #f)
   (hash-set! db "_counts" (make-counts))
+  (hash-set! db "_builder" (builder-new))
+  (hash-set! db "_desired_indexes" (make-hash))
   (define manifest
     (if (and (string? path)
              (not (string=? path ""))
@@ -50,6 +58,57 @@
   (hash-set! db "_delta" (catalog-delta catalog))
   catalog)
 
+(define (db-find-segment db seg-id)
+  (let loop ((segs (catalog-segments (hash-ref db "catalog"))))
+    (cond
+      ((null? segs) #f)
+      ((= (segment-id (car segs)) seg-id) (car segs))
+      (else (loop (cdr segs))))))
+
+(define (db-want-index! db col kind)
+  (define key (local-index-key col kind))
+  (hash-set! (hash-ref db "_desired_indexes") key (cons col kind))
+  #t)
+
+(define (db-build-index db seg-id col kind)
+  (define seg (db-find-segment db seg-id))
+  (when (not seg)
+    (error "db-build-index: segment not found" seg-id))
+  (builder-enqueue! (hash-ref db "_builder") seg col kind)
+  #t)
+
+(define (db-build-index-sync db seg-id col kind)
+  (define seg (db-find-segment db seg-id))
+  (when (not seg)
+    (error "db-build-index-sync: segment not found" seg-id))
+  (define idx (local-index-build seg col kind))
+  (builder-publish-index! seg col kind idx)
+  idx)
+
+(define (db-drop-index db seg-id col kind)
+  (define seg (db-find-segment db seg-id))
+  (if seg
+      (builder-drop-index! seg col kind)
+      #f))
+
+(define (db-wait-index-builder! db)
+  (builder-wait-idle! (hash-ref db "_builder")))
+
+(define (db-index-memory-bytes db)
+  (let loop ((segs (catalog-segments (hash-ref db "catalog"))) (acc 0))
+    (if (null? segs)
+        acc
+        (loop (cdr segs) (+ acc (segment-index-bytes-total (car segs)))))))
+
+(define (db-data-memory-bytes db)
+  (define cat (hash-ref db "catalog"))
+  (define seg-bytes
+    (let loop ((segs (catalog-segments cat)) (acc 0))
+      (if (null? segs)
+          acc
+          (loop (cdr segs) (+ acc (segment-data-bytes (car segs)))))))
+  (+ seg-bytes (* (delta-len (catalog-delta cat)) 48)))
+
 (define (db-freeze-delta! db)
   (define cat (hash-ref db "catalog"))
   (define delta (catalog-delta cat))
@@ -61,7 +120,15 @@
     (define new-cat (catalog-add-segment cat seg new-delta))
     (define cnts (hash-ref db "_counts"))
     (vector-set! cnts 4 (+ (vector-ref cnts 4) 1))
-    (db-publish! db new-cat))
+    (db-publish! db new-cat)
+    ;; Auto-enqueue any desired local indexes on the newly frozen segment
+    (define desired (hash-ref db "_desired_indexes"))
+    (define b (hash-ref db "_builder"))
+    (let loop ((ks (hash-keys desired)))
+      (when (not (null? ks))
+        (let ((spec (hash-ref desired (car ks))))
+          (builder-enqueue! b seg (car spec) (cdr spec)))
+        (loop (cdr ks)))))
   db)
 
 (define (db-insert db row)
@@ -102,8 +169,8 @@
                 (loop (cdr segs))))))))
 
 (define (db-query-scan cat cnts pred collect)
-  ;; Scan oldest segment first, then delta. With collect=cons and a final
-  ;; reverse, result order is chronological (segment rows then delta rows).
+  ;; Scan oldest segment first, then delta. Prefer published local indexes
+  ;; on each segment; fall back to ZoneMap + column scan when unavailable.
   (let loop ((segs (catalog-segments cat)))
     (when (not (null? segs))
       (define seg (car segs))
@@ -113,8 +180,14 @@
             (vector-set! cnts 0 (+ (vector-ref cnts 0) 1))
             (loop (cdr segs)))
           (begin
-            (define scanned (segment-scan seg pred collect))
-            (vector-set! cnts 1 (+ (vector-ref cnts 1) scanned))
+            (define idx-scanned (segment-query-indexed seg pred collect))
+            (if idx-scanned
+                (begin
+                  (vector-set! cnts 5 (+ (vector-ref cnts 5) 1))
+                  (vector-set! cnts 1 (+ (vector-ref cnts 1) idx-scanned)))
+                (begin
+                  (define scanned (segment-scan seg pred collect))
+                  (vector-set! cnts 1 (+ (vector-ref cnts 1) scanned))))
             (loop (cdr segs))))))
   (define delta (catalog-delta cat))
   (define scanned-d (delta-scan delta pred collect))
@@ -136,7 +209,7 @@
      (db-query-scan cat cnts pred collect)))
   (reverse results))
 
-;; Full-scan reference implementation (bypasses ZoneMap and any indexes)
+;; Full-scan reference implementation (bypasses ZoneMap and all local indexes)
 (define (db-scan-all-pred db pred)
   (define cat (hash-ref db "catalog"))
   (define results '())
@@ -167,6 +240,7 @@
 (define (db-stats db)
   (define cat (hash-ref db "catalog"))
   (define cnts (hash-ref db "_counts"))
+  (define b (hash-ref db "_builder"))
   (define out (make-hash))
   (hash-set! out "segments" (length (catalog-segments cat)))
   (hash-set! out "delta_rows" (delta-len (catalog-delta cat)))
@@ -176,6 +250,11 @@
   (hash-set! out "queries" (vector-ref cnts 2))
   (hash-set! out "inserts" (vector-ref cnts 3))
   (hash-set! out "segments_created" (vector-ref cnts 4))
+  (hash-set! out "index_hits" (vector-ref cnts 5))
+  (hash-set! out "index_memory_bytes" (db-index-memory-bytes db))
+  (hash-set! out "data_memory_bytes" (db-data-memory-bytes db))
+  (hash-set! out "builder_pending" (builder-pending-count b))
+  (hash-set! out "builder_completed" (builder-completed-count b))
   (hash-set! out "catalog_version" (catalog-version cat))
   (hash-set! out "persist_level" (persist-level))
   out)
@@ -192,5 +271,6 @@
   #t)
 
 (define (db-close db)
+  (builder-stop! (hash-ref db "_builder"))
   (hash-set! db "closed" #t)
   #t)

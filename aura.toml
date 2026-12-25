@@ -16,4 +16,6 @@ exports = [
   "adaptive-db/storage/catalog",
   "adaptive-db/storage/persist",
   "adaptive-db/index/zonemap",
+  "adaptive-db/index/local",
+  "adaptive-db/index/builder",
 ]

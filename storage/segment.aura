@@ -69,17 +69,17 @@
   (hash-set! s "ts-ordered"
              (let ((hint (hash-ref cols "ts-ordered" 'unset)))
                (if (eq? hint 'unset) (ts-nondecreasing? tss n) hint)))
-  (hash-set! s "indexes" (make-hash))
+  (hash-set! s "indexes" (vector (make-hash)))
   s)
 
 (define (segment-id s) (hash-ref s "id"))
 (define (segment-nrows s) (hash-ref s "nrows"))
 (define (segment-checksum s) (hash-ref s "checksum"))
 (define (segment-zonemap s) (hash-ref s "zonemap"))
-(define (segment-indexes s) (hash-ref s "indexes"))
+(define (segment-indexes s) (vector-ref (hash-ref s "indexes") 0))
 
 (define (segment-set-indexes! s indexes)
-  (hash-set! s "indexes" indexes)
+  (vector-set! (hash-ref s "indexes") 0 indexes)
   s)
 
 (define (segment-ensure-pk! s)

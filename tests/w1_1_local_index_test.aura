@@ -1,0 +1,105 @@
+; W1-1 local index test: Hash, Ordered Projection, Inverted, async Fiber build, atomic publish, drop fallback, auto-build on freeze
+(require "db" all:)
+(require "storage/schema" all:)
+(require "storage/segment" all:)
+(require "storage/catalog" all:)
+
+(define (fail msg) (error msg))
+(define (check c msg) (when (not c) (fail msg)))
+
+(define db (db-open ":memory:"))
+(define N 2000)
+(define (mk i)
+  (make-row i (+ 1700000000000 i) (+ 1 (modulo (* i 7) 100))
+            (modulo i 5) (modulo (* i 97) 10000)
+            (vector-ref TAGS (modulo i TAG-COUNT))))
+
+;; Insert 2000 rows -> freeze seg1, insert 2000 more -> freeze seg2
+(let loop ((i 1))
+  (when (<= i 1000)
+    (db-insert db (mk i))
+    (loop (+ i 1))))
+(db-freeze-delta! db)
+(let loop ((i 1001))
+  (when (<= i N)
+    (db-insert db (mk i))
+    (loop (+ i 1))))
+(db-freeze-delta! db)
+
+(define segs (catalog-segments (db-catalog db)))
+(define s1 (segment-id (car segs)))
+(define s2 (segment-id (cadr segs)))
+
+;; 1. Baseline scan rows before indexing
+(define st0 (db-stats db))
+(define sc0 (hash-ref st0 "rows_scanned"))
+(define pred-eq (list 'eq "tenant_id" 7))
+(define base-eq (db-query db pred-eq))
+(define sc1 (hash-ref (db-stats db) "rows_scanned"))
+(define scan-before (- sc1 sc0))
+(check (= scan-before N) "baseline scans all rows")
+
+;; 2. Async background Fiber build for hash(tenant_id), inverted(status), ordered(amount)
+(db-build-index db s1 "tenant_id" 'hash)
+(db-build-index db s2 "tenant_id" 'hash)
+(db-build-index db s1 "status" 'inverted)
+(db-build-index db s2 "status" 'inverted)
+(db-build-index db s1 "amount" 'ordered)
+(db-build-index db s2 "amount" 'ordered)
+
+;; Concurrent reads & writes while background fiber builds
+(let loop ((k 0))
+  (when (< k 20)
+    (define got (db-query db pred-eq))
+    (define ref (db-scan-all-pred db pred-eq))
+    (check (equal? got ref) "concurrent query matches ref")
+    (loop (+ k 1))))
+
+(db-wait-index-builder! db)
+(check (> (db-index-memory-bytes db) 0) "index memory accounted")
+
+;; 3. Hash index reduces rows_scanned dramatically
+(define sc2 (hash-ref (db-stats db) "rows_scanned"))
+(define idx-eq (db-query db pred-eq))
+(define sc3 (hash-ref (db-stats db) "rows_scanned"))
+(define scan-after (- sc3 sc2))
+(check (equal? idx-eq base-eq) "hash eq matches baseline")
+(check (< scan-after (quotient scan-before 10)) "hash scans < 10% of full scan")
+
+;; 4. Ordered projection range query visits only matching slice
+(define pred-rng (list 'range "amount" 1000 1200))
+(define sc4 (hash-ref (db-stats db) "rows_scanned"))
+(define idx-rng (db-query db pred-rng))
+(define sc5 (hash-ref (db-stats db) "rows_scanned"))
+(define ref-rng (db-scan-all-pred db pred-rng))
+(check (equal? idx-rng ref-rng) "ordered range matches ref")
+(check (= (- sc5 sc4) (length idx-rng)) "ordered range visits exact hit slice")
+
+;; 5. Multi-column intersection (tenant_id hash AND status inverted)
+(define pred-and (list 'and (list 'eq "tenant_id" 7) (list 'eq "status" 2)))
+(define idx-and (db-query db pred-and))
+(define ref-and (db-scan-all-pred db pred-and))
+(check (equal? idx-and ref-and) "multi-column intersection matches ref")
+
+;; 6. Drop index falls back to ZoneMap + scan with identical results
+(check (db-drop-index db s1 "tenant_id" 'hash) "drop s1 hash")
+(check (db-drop-index db s2 "tenant_id" 'hash) "drop s2 hash")
+(define sc6 (hash-ref (db-stats db) "rows_scanned"))
+(define after-drop (db-query db pred-eq))
+(define sc7 (hash-ref (db-stats db) "rows_scanned"))
+(check (equal? after-drop base-eq) "after drop matches baseline")
+(check (= (- sc7 sc6) N) "after drop falls back to full scan")
+
+;; 7. Auto-build on Delta freeze when column is marked desired
+(db-want-index! db "tenant_id" 'hash)
+(let loop ((i (+ N 1)))
+  (when (<= i (+ N 500))
+    (db-insert db (mk i))
+    (loop (+ i 1))))
+(db-freeze-delta! db)
+(db-wait-index-builder! db)
+(define seg3 (car (reverse (catalog-segments (db-catalog db)))))
+(check (not (not (hash-ref (segment-indexes seg3) "tenant_id:hash" #f))) "auto-built on freeze")
+
+(db-close db)
+(display "ok") (newline)
