@@ -1,17 +1,37 @@
 name: ci
-on: [push, pull_request]
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
 jobs:
   test:
-    runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/cybrid-systems/aura:nightly
+    name: aura test & bench check
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - run: aura test
-      # On a vX.Y.Z tag, print the index line; it is the body of the index
-      # pull request (docs/pkg/authoring.md).
-      - if: startsWith(github.ref, 'refs/tags/v')
-        run: aura publish
+      - name: install aura (nightly)
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.aura/current/bin" >> "$GITHUB_PATH"
+      - name: verify aura version and entry
+        run: |
+          aura --version
+          aura run
+      - name: run aura tests
+        run: |
+          for t in tests/*_test.aura; do
+            echo "==> $t"
+            aura test "$t"
+          done
+      - name: verify python benchmark scripts
+        run: |
+          python3 -m py_compile bench/*.py
+          bash -n bench/run_all.sh
