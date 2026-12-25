@@ -2,7 +2,7 @@
 ; (require "storage/segment" all:)
 
 (export segment-from-columns segment-nrows segment-checksum
-        segment-zonemap segment-row-ref segment-scan
+        segment-zonemap segment-row-ref segment-scan segment-count segment-agg-status
         segment-col-ref segment-col-vec segment-indexes segment-set-indexes!
         segment-id segment-find-pk segment-ensure-pk!)
 
@@ -366,3 +366,65 @@
               (- n i0))
             (segment-scan-generic s n (list 'and p1 p2 p3 p4) visit)))
       (segment-scan-generic s n (list 'and p1 p2 p3 p4) visit)))
+
+;; Zero-materialization columnar count for common predicates
+(define (segment-count-and2-eq-range s n c1 v1 c2 lo hi)
+  (let ((vec1 (segment-col-vec s c1))
+        (vec2 (segment-col-vec s c2)))
+    (if (and vec1 vec2 (integer? v1))
+        (let ((i0 (if (and (string=? c2 "ts") (hash-ref s "ts-ordered" #f)) (ts-lower-bound vec2 n lo) 0))
+              (i1 (if (and (string=? c2 "ts") (hash-ref s "ts-ordered" #f)) (ts-upper-bound vec2 n hi) n)))
+          (let loop ((i i0) (cnt 0))
+            (if (>= i i1)
+                (cons cnt (- i1 i0))
+                (let ((x2 (vector-ref vec2 i)))
+                  (if (and (= (vector-ref vec1 i) v1) (<= lo x2) (<= x2 hi))
+                      (loop (+ i 1) (+ cnt 1))
+                      (loop (+ i 1) cnt))))))
+        #f)))
+
+(define (segment-count s pred)
+  (define n (hash-ref s "nrows"))
+  (if (= n 0)
+      (cons 0 0)
+      (cond
+        ((and (pair? pred) (eq? (car pred) 'and) (= (length (cdr pred)) 2))
+         (let ((p1 (car (cdr pred))) (p2 (car (cdr (cdr pred)))))
+           (if (and (pair? p1) (eq? (car p1) 'eq) (pair? p2) (eq? (car p2) 'range))
+               (let ((res (segment-count-and2-eq-range s n (car (cdr p1)) (car (cdr (cdr p1)))
+                                                       (car (cdr p2)) (car (cdr (cdr p2))) (car (cdr (cdr (cdr p2)))))))
+                 (if res res
+                     (let ((c 0))
+                       (define sc (segment-scan s pred (lambda (r) (set! c (+ c 1)))))
+                       (cons c sc))))
+               (let ((c 0))
+                 (define sc (segment-scan s pred (lambda (r) (set! c (+ c 1)))))
+                 (cons c sc)))))
+        (else
+         (let ((c 0))
+           (define sc (segment-scan s pred (lambda (r) (set! c (+ c 1)))))
+           (cons c sc))))))
+
+;; Zero-materialization columnar status aggregation for (ts in [ts-lo, ts-hi] AND amount >= amt-lo)
+;; Returns (vector c1 sum1 c2 sum2 scanned)
+(define (segment-agg-status s ts-lo ts-hi amt-lo s1 s2)
+  (define n (hash-ref s "nrows"))
+  (if (= n 0)
+      (vector 0 0 0 0 0)
+      (let* ((tss (hash-ref s "tss"))
+             (amts (hash-ref s "amounts"))
+             (stats (hash-ref s "statuses"))
+             (i0 (if (hash-ref s "ts-ordered" #f) (ts-lower-bound tss n ts-lo) 0))
+             (i1 (if (hash-ref s "ts-ordered" #f) (ts-upper-bound tss n ts-hi) n)))
+        (let loop ((i i0) (c1 0) (sum1 0) (c2 0) (sum2 0))
+          (if (>= i i1)
+              (vector c1 sum1 c2 sum2 (- i1 i0))
+              (let ((t (vector-ref tss i))
+                    (a (vector-ref amts i)))
+                (if (and (<= ts-lo t) (<= t ts-hi) (>= a amt-lo))
+                    (let ((st (vector-ref stats i)))
+                      (cond
+                        ((= st s1) (loop (+ i 1) (+ c1 1) (+ sum1 a) c2 sum2))
+                        ((= st s2) (loop (+ i 1) c1 sum1 (+ c2 1) (+ sum2 a)))
+                        (else (loop (+ i 1) c1 sum1 c2 sum2))))
+                    (loop (+ i 1) c1 sum1 c2 sum2))))))))

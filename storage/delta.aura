@@ -4,7 +4,7 @@
 (export delta-new delta-len delta-capacity
         delta-append! delta-append-cols! delta-append-batch-cols! delta-row-ref delta-find-pk
         delta-freeze-columns delta-checksum
-        delta-scan delta-clear!
+        delta-scan delta-count delta-agg-status delta-clear!
         row-matches? tag->code tag->code?)
 
 (require "storage/schema" all:)
@@ -540,3 +540,33 @@
                (- i1 i0))
              (delta-scan-generic d n (list 'and p1 p2) visit))))
       (else (delta-scan-generic d n (list 'and p1 p2) visit)))))
+
+(define (delta-count d pred)
+  (define n (vector-ref d 0))
+  (if (= n 0)
+      (cons 0 0)
+      (let ((c 0))
+        (define sc (delta-scan d pred (lambda (r) (set! c (+ c 1)))))
+        (cons c sc))))
+
+(define (delta-agg-status d ts-lo ts-hi amt-lo s1 s2)
+  (define n (vector-ref d 0))
+  (if (= n 0)
+      (vector 0 0 0 0 0)
+      (let* ((tss (vector-ref d 2))
+             (amts (vector-ref d 5))
+             (stats (vector-ref d 4))
+             (i0 (if (vector-ref d 9) (delta-ts-lb tss n ts-lo) 0))
+             (i1 (if (vector-ref d 9) (delta-ts-ub tss n ts-hi) n)))
+        (let loop ((i i0) (c1 0) (sum1 0) (c2 0) (sum2 0))
+          (if (>= i i1)
+              (vector c1 sum1 c2 sum2 (- i1 i0))
+              (let ((t (vector-ref tss i))
+                    (a (vector-ref amts i)))
+                (if (and (<= ts-lo t) (<= t ts-hi) (>= a amt-lo))
+                    (let ((st (vector-ref stats i)))
+                      (cond
+                        ((= st s1) (loop (+ i 1) (+ c1 1) (+ sum1 a) c2 sum2))
+                        ((= st s2) (loop (+ i 1) c1 sum1 (+ c2 1) (+ sum2 a)))
+                        (else (loop (+ i 1) c1 sum1 c2 sum2))))
+                    (loop (+ i 1) c1 sum1 c2 sum2))))))))

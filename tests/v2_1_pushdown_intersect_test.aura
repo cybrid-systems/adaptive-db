@@ -1,0 +1,88 @@
+; tests/v2_1_pushdown_intersect_test.aura — v2-1 query pushdown (db-count, db-agg-status) & multi-index sorted intersection
+(require "db" all:)
+(require "storage/schema" all:)
+(require "index/local" all:)
+
+(define (assert-eq label got want)
+  (when (not (equal? got want))
+    (error (string-append "FAIL " label) (list 'got got 'want want))))
+
+;; 1. Unit test intersect-sorted-vecs
+(assert-eq "intersect-basic"
+           (intersect-sorted-vecs (vector 1 3 5 7 9) (vector 2 3 6 7 10))
+           (vector 3 7))
+(assert-eq "intersect-empty"
+           (intersect-sorted-vecs (vector 1 2 3) (vector 4 5 6))
+           (vector))
+(assert-eq "intersect-identical"
+           (intersect-sorted-vecs (vector 0 4 8) (vector 0 4 8))
+           (vector 0 4 8))
+
+;; 2. Build a DB with 1 frozen segment (4000 rows) + delta (500 rows)
+(define db (db-open ":memory:"))
+(define tags-arr (vector "web" "ios" "android" "api" "batch"))
+(let loop ((i 1))
+  (when (<= i 4500)
+    (db-insert-cols! db
+                     i
+                     (+ 1700000000000 i)
+                     (+ 1 (modulo i 20))
+                     (modulo i 5)
+                     (modulo (* i 37) 20000)
+                     (vector-ref tags-arr (modulo i 5)))
+    (when (= i 4000)
+      (db-freeze-delta! db))
+    (loop (+ i 1))))
+
+;; 3. Differential check: db-count vs db-scan-all-pred
+(define pred-cnt (list 'and (list 'eq "status" 2) (list 'range "amount" 2000 12000)))
+(define ref-cnt (length (db-scan-all-pred db pred-cnt)))
+(assert-eq "db-count-no-idx" (db-count db pred-cnt) ref-cnt)
+
+;; 4. Differential check: db-agg-status vs db-scan-all-pred
+(define lo 1700000001000)
+(define hi 1700000004300)
+(define amt-lo 10000)
+(define ref-rows (db-scan-all-pred db (list 'and (list 'range "ts" lo hi) (list 'ge "amount" amt-lo))))
+(define rc2 0) (define rs2 0)
+(define rc3 0) (define rs3 0)
+(let loop ((rs ref-rows))
+  (when (not (null? rs))
+    (define r (car rs))
+    (cond
+      ((= (row-status r) 2) (set! rc2 (+ rc2 1)) (set! rs2 (+ rs2 (row-amount r))))
+      ((= (row-status r) 3) (set! rc3 (+ rc3 1)) (set! rs3 (+ rs3 (row-amount r)))))
+    (loop (cdr rs))))
+(define got-agg (db-agg-status db lo hi amt-lo 2 3))
+(assert-eq "db-agg-status" got-agg (list (list 2 rc2 rs2) (list 3 rc3 rs3)))
+
+;; 5. Multi-index sorted intersection verification:
+;;    Build BOTH tenant_id:hash AND status:inverted on segment 1.
+;;    For (and (eq "tenant_id" 1) (eq "status" 1)):
+;;      tenant_id=1 has 200 rows in seg1, status=1 has 800 rows in seg1,
+;;      their intersection has exactly 200 rows (since i%20==0 => i%5==0, wait use status=0 vs tenant=2):
+;;      Actually i%20==1 => i%5==1, so let's test (tenant_id=1, status=2) which has 0 intersection!
+;;      Single-index min(200, 800) = 200 rows scanned; intersection = 0 rows scanned!
+(define seg-id (car (map (lambda (s) (hash-ref s "id")) (hash-ref (db-catalog db) "segments"))))
+(db-build-index-sync db seg-id "tenant_id" 'hash)
+(db-build-index-sync db seg-id "status" 'inverted)
+
+(define pred-disjoint (list 'and (list 'eq "tenant_id" 1) (list 'eq "status" 2)))
+(define scanned-before (hash-ref (db-stats db) "rows_scanned"))
+(define res-disjoint (db-query db pred-disjoint))
+(define scanned-after (hash-ref (db-stats db) "rows_scanned"))
+;; Delta has 500 rows scanned; segment 1 intersection must scan 0 rows (total delta = 500, strictly < 500 + 200)
+(assert-eq "intersect-disjoint-empty" (length res-disjoint) 0)
+(assert-eq "intersect-reduced-scans" (< (- scanned-after scanned-before) 550) #t)
+
+;; Also verify db-count with index built still matches ref-cnt
+(assert-eq "db-count-with-idx" (db-count db pred-cnt) ref-cnt)
+
+;; Verify adaptive=True path for db-count and db-agg-status
+(db-set-adaptive! db #t)
+(assert-eq "db-count-adaptive" (db-count db pred-cnt) ref-cnt)
+(assert-eq "db-agg-status-adaptive" (db-agg-status db lo hi amt-lo 2 3) (list (list 2 rc2 rs2) (list 3 rc3 rs3)))
+
+(db-close db)
+(display "ok")
+(newline)

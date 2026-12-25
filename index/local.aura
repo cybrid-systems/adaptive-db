@@ -1,7 +1,7 @@
 ; index/local.aura — Segment-local Hash, Ordered Projection, and Inverted indexes
 ; (require "index/local" all:)
 
-(export local-index-build local-index-kind local-index-col local-index-bytes
+(export local-index-build local-index-kind local-index-col local-index-bytes intersect-sorted-vecs
         local-index-key local-index-lookup-eq local-index-lookup-range
         segment-query-indexed segment-data-bytes)
 
@@ -248,6 +248,38 @@
 
 ;; Try executing pred on seg using published local indexes.
 ;; Returns scanned-count (>= 0) if accelerated, or #f to fall back to segment-scan.
+;; Two-pointer O(|a|+|b|) intersection of two strictly ascending integer row-index vectors.
+(define (intersect-sorted-vecs a b)
+  (define na (vector-length a))
+  (define nb (vector-length b))
+  (define cap (min na nb))
+  (if (= cap 0)
+      (vector)
+      (let ((tmp (make-vector cap 0)))
+        (let loop ((i 0) (j 0) (k 0))
+          (if (or (>= i na) (>= j nb))
+              (if (= k cap)
+                  tmp
+                  (let ((out (make-vector k 0)))
+                    (let cp ((m 0))
+                      (when (< m k)
+                        (vector-set! out m (vector-ref tmp m))
+                        (cp (+ m 1))))
+                    out))
+              (let ((va (vector-ref a i))
+                    (vb (vector-ref b j)))
+                (cond
+                  ((= va vb)
+                   (vector-set! tmp k va)
+                   (loop (+ i 1) (+ j 1) (+ k 1)))
+                  ((< va vb) (loop (+ i 1) j k))
+                  (else (loop i (+ j 1) k)))))))))
+
+(define (merge-cand cand v)
+  (if (not cand)
+      v
+      (intersect-sorted-vecs cand v)))
+
 (define (segment-query-indexed seg pred visit)
   ;; Snapshot the segment's immutable index map once (atomic pointer read)
   (define idx-map (segment-indexes seg))
@@ -380,12 +412,11 @@
                    i1)))))
           ((eq? op 'and)
            ;; Collect candidate row-index vectors from all indexed sub-predicates,
-           ;; intersect them, then verify remaining sub-predicates.
+           ;; intersect them via two-pointer O(|a|+|b|), then verify remaining sub-predicates.
            (let ((subs (cdr pred)))
              (define cand #f)
-             (define scanned 0)
              (let loop ((ps subs))
-               (when (not (null? ps))
+               (when (and (not (null? ps)) (or (not cand) (> (vector-length cand) 0)))
                  (let ((p (car ps)))
                    (cond
                      ((and (pair? p) (eq? (car p) 'eq))
@@ -394,25 +425,15 @@
                           (let ((v (local-index-lookup-eq idx (car (cdr (cdr p))))))
                             (when (eq? (local-index-kind idx) 'ordered)
                               (sort-int-vec! v))
-                            (if (not cand)
-                                (begin
-                                  (set! cand v)
-                                  (set! scanned (vector-length v)))
-                                (when (< (vector-length v) (vector-length cand))
-                                  (set! cand v)
-                                  (set! scanned (vector-length v))))))))
+                            (set! cand (merge-cand cand v))))))
                      ((and (pair? p) (eq? (car p) 'range))
                       (let ((idx (find-range-index idx-map (car (cdr p)))))
                         (when idx
                           (if (eq? (local-index-kind idx) 'crack)
                               (let* ((cres (crack-query-range seg idx (car (cdr (cdr p))) (car (cdr (cdr (cdr p))))))
-                                     (v (car cres))
-                                     (sc (car (cdr cres))))
+                                     (v (car cres)))
                                 (sort-int-vec! v)
-                                (if (not cand)
-                                    (begin (set! cand v) (set! scanned sc))
-                                    (when (< (vector-length v) (vector-length cand))
-                                      (set! cand v) (set! scanned sc))))
+                                (set! cand (merge-cand cand v)))
                               (let* ((res (local-index-lookup-range idx (car (cdr (cdr p))) (car (cdr (cdr (cdr p))))))
                                      (rows (car res))
                                      (i0 (car (cdr res)))
@@ -424,32 +445,21 @@
                                     (vector-set! v k (vector-ref rows (+ i0 k)))
                                     (cp (+ k 1))))
                                 (sort-int-vec! v)
-                                (if (not cand)
-                                    (begin (set! cand v) (set! scanned cnt))
-                                    (when (< (vector-length v) (vector-length cand))
-                                      (set! cand v) (set! scanned cnt))))))))
+                                (set! cand (merge-cand cand v)))))))
                      ((and (pair? p) (eq? (car p) 'ge))
                       (let ((idx (find-range-index idx-map (car (cdr p)))))
                         (when (and idx (eq? (local-index-kind idx) 'crack))
                           (let* ((cres (crack-query-ge seg idx (car (cdr (cdr p)))))
-                                 (v (car cres))
-                                 (sc (car (cdr cres))))
+                                 (v (car cres)))
                             (sort-int-vec! v)
-                            (if (not cand)
-                                (begin (set! cand v) (set! scanned sc))
-                                (when (< (vector-length v) (vector-length cand))
-                                  (set! cand v) (set! scanned sc)))))))
+                            (set! cand (merge-cand cand v))))))
                      ((and (pair? p) (eq? (car p) 'le))
                       (let ((idx (find-range-index idx-map (car (cdr p)))))
                         (when (and idx (eq? (local-index-kind idx) 'crack))
                           (let* ((cres (crack-query-le seg idx (car (cdr (cdr p)))))
-                                 (v (car cres))
-                                 (sc (car (cdr cres))))
+                                 (v (car cres)))
                             (sort-int-vec! v)
-                            (if (not cand)
-                                (begin (set! cand v) (set! scanned sc))
-                                (when (< (vector-length v) (vector-length cand))
-                                  (set! cand v) (set! scanned sc)))))))))
+                            (set! cand (merge-cand cand v))))))))
                  (loop (cdr ps))))
              (if (not cand)
                  #f
@@ -460,5 +470,5 @@
                          (when (row-matches? r pred)
                            (visit r)))
                        (loop (+ k 1))))
-                   scanned))))
+                   m))))
           (else #f)))))
