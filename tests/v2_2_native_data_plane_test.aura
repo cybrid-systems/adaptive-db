@@ -1,0 +1,133 @@
+; tests/v2_2_native_data_plane_test.aura — v2-2 C11 Native Data Plane + Pure Aura fallback differential test
+(require "std/fs" all:)
+(require "std/io" all:)
+(require "db" all:)
+(require "storage/schema" all:)
+(require "storage/segment" all:)
+(require "storage/catalog" all:)
+(require "storage/persist" all:)
+
+(define (check cond msg)
+  (when (not cond)
+    (display "FAIL: ") (display msg) (newline)
+    (error msg)))
+
+(define (merge-by-id a b)
+  (let loop ((x a) (y b) (acc '()))
+    (cond ((null? x) (append (reverse acc) y))
+          ((null? y) (append (reverse acc) x))
+          ((< (row-id (car x)) (row-id (car y))) (loop (cdr x) y (cons (car x) acc)))
+          (else (loop x (cdr y) (cons (car y) acc))))))
+
+(define (sort-by-id xs)
+  (if (or (null? xs) (null? (cdr xs)))
+      xs
+      (let loop ((slow xs) (fast xs) (left '()))
+        (if (or (null? fast) (null? (cdr fast)))
+            (merge-by-id (sort-by-id (reverse left)) (sort-by-id slow))
+            (loop (cdr slow) (cdr (cdr fast)) (cons (car slow) left))))))
+
+;; Write a deterministic 1200-row CSV (including custom tag) to /tmp
+(define csv-path "/tmp/adb_v2_2_test.csv")
+(define tags-arr (vector "web" "ios" "android" "api" "batch" "custom-tag-x"))
+(define N 1200)
+(let ((p (open-output-string)))
+  (write-string "id,ts,tenant_id,status,amount,tag\n" p)
+  (let loop ((i 1))
+    (when (<= i N)
+      (define ts (+ 1700000000000 (* i 10)))
+      (define ten (+ 1 (modulo i 25)))
+      (define st (modulo i 5))
+      (define amt (* (+ 1 (modulo (* i 37) 500)) 10))
+      (define tg (vector-ref tags-arr (modulo i 6)))
+      (write-string (number->string i) p) (write-string "," p)
+      (write-string (number->string ts) p) (write-string "," p)
+      (write-string (number->string ten) p) (write-string "," p)
+      (write-string (number->string st) p) (write-string "," p)
+      (write-string (number->string amt) p) (write-string "," p)
+      (write-string tg p) (write-string "\n" p)
+      (loop (+ i 1))))
+  (file-write csv-path (get-output-string p)))
+
+;; Load into DB1 via db-load-csv!
+(define db1 (db-open ":memory:"))
+(define loaded (db-load-csv! db1 csv-path))
+(check (= loaded N) "loaded N rows")
+(check (= (db-row-count db1) N) "row-count N")
+(check (= (db-checksum db1) 720600) "checksum 1..1200")
+
+;; Verify native segment metadata when native is enabled
+(when (db-native-enabled?)
+  (define seg0 (car (catalog-segments (db-catalog db1))))
+  (check (if (segment-native-handle seg0) #t #f) "native handle attached")
+  (check (> (segment-native-bytes seg0) 0) "native bytes > 0")
+  (check (<= (segment-native-bytes seg0) (* N 40)) "compact <= 40B/row"))
+
+;; Build reference DB2 via pure row-by-row inserts into Delta (unfrozen, pure Aura scan)
+(define db2 (db-open ":memory:"))
+(let loop ((i 1))
+  (when (<= i N)
+    (db-insert-cols! db2
+                     i
+                     (+ 1700000000000 (* i 10))
+                     (+ 1 (modulo i 25))
+                     (modulo i 5)
+                     (* (+ 1 (modulo (* i 37) 500)) 10)
+                     (vector-ref tags-arr (modulo i 6)))
+    (loop (+ i 1))))
+(check (= (db-checksum db1) (db-checksum db2)) "checksum matches reference")
+
+;; Differential queries across all predicate shapes
+(define preds
+  (list
+    '(pk 1)
+    '(pk 789)
+    '(pk 1200)
+    '(pk 99999)
+    '(eq "tenant_id" 7)
+    '(eq "tag" "custom-tag-x")
+    '(eq "tag" "web")
+    '(eq "tag" "nonexistent")
+    '(range "ts" 1700000002000 1700000006000)
+    '(ge "amount" 4500)
+    '(le "ts" 1700000000500)
+    '(and (eq "tenant_id" 3) (eq "status" 3))
+    '(and (eq "tenant_id" 5) (range "ts" 1700000001000 1700000010000))
+    '(and (eq "tag" "ios") (range "ts" 1700000001000 1700000009000))
+    '(and (range "ts" 1700000002000 1700000008000) (ge "amount" 3000))
+    '(and (eq "status" 2) (ge "amount" 4000))
+    '(and (eq "tenant_id" 4) (eq "status" 4) (eq "tag" "batch") (ge "ts" 1700000002000))))
+
+(for-each
+  (lambda (pred)
+    (define r1 (sort-by-id (db-query db1 pred)))
+    (define r2 (sort-by-id (db-query db2 pred)))
+    (check (equal? r1 r2) "diff query mismatch")
+    (define c1 (db-count db1 pred))
+    (define c2 (db-count db2 pred))
+    (check (= c1 c2) "diff count mismatch")
+    (check (= c1 (length r1)) "count matches query len"))
+  preds)
+
+;; Differential status aggregation
+(define agg1 (db-agg-status db1 1700000002000 1700000010000 2000 1 3))
+(define agg2 (db-agg-status db2 1700000002000 1700000010000 2000 1 3))
+(check (equal? agg1 agg2) "diff agg-status mismatch")
+
+;; Snapshot & reload compatibility
+(define snap-dir (if (db-native-enabled?) "/tmp/adb_v2_2_snap_native" "/tmp/adb_v2_2_snap_pure"))
+(persist-save snap-dir (db-catalog db1))
+(define db4 (db-open snap-dir))
+(check (= (db-row-count db4) N) "reloaded row count")
+(check (= (db-checksum db4) 720600) "reloaded checksum")
+(check (equal? (sort-by-id (db-query db4 '(eq "tag" "custom-tag-x")))
+               (sort-by-id (db-query db2 '(eq "tag" "custom-tag-x"))))
+       "reloaded custom tag query")
+(db-close db4)
+
+;; Explicit free idempotency
+(for-each segment-free! (catalog-segments (db-catalog db1)))
+(db-close db1)
+(db-close db2)
+
+(display "OK") (newline)

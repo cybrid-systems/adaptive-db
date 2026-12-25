@@ -13,3 +13,4 @@ aura.lock.local
 *~
 .DS_Store
 __pycache__/
+native/*.so

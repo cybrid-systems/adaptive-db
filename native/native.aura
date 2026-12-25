@@ -1,0 +1,249 @@
+; native/native.aura — optional C11 native data plane loader (aura_ext ABI 1 + C ABI)
+; Falls back seamlessly to pure Aura (#f) when libadaptive_db_ext.so is absent,
+; ffi is not granted, or ADB_DISABLE_NATIVE=1.
+; (require "native/native" all:)
+
+(export adb-native-load adb-native-enabled?
+        adb-seg-load-csv adb-seg-builder-new adb-seg-builder-push adb-seg-builder-finish
+        adb-seg-meta adb-seg-free! adb-seg-find-pk
+        adb-seg-row-ref adb-seg-col-ref adb-seg-col-vec
+        adb-seg-scan-all adb-seg-scan-eq adb-seg-scan-range
+        adb-seg-scan-ge adb-seg-scan-le
+        adb-seg-scan-and2-eq-eq adb-seg-scan-and2-eq-range
+        adb-seg-scan-and2-range-ge adb-seg-scan-and2-eq-ge
+        adb-seg-scan-and4
+        adb-seg-count-eq adb-seg-count-range adb-seg-count-and2-eq-range
+        adb-seg-agg-status)
+
+(require "std/fs" all:)
+
+(define *adb-native-tried* #f)
+(define *adb-native-ok* #f)
+
+;; Bound C functions (populated lazily when ffi is granted and .so exists)
+(define *c-handle* #f)
+(define *c-close!* #f)
+(define *c-opaque->int* #f)
+(define *f-seg-free* #f)
+(define *f-bld-new* #f)
+(define *f-bld-push* #f)
+(define *f-bld-finish* #f)
+(define *f-load-csv* #f)
+(define *f-list-len* #f)
+(define *f-list-take* #f)
+(define *f-list-free* #f)
+(define *f-meta-at* #f)
+(define *f-find-pk* #f)
+(define *f-col-i64* #f)
+(define *f-row-tag* #f)
+(define *f-last-scanned* #f)
+(define *f-res-idx-at* #f)
+(define *f-scan-all* #f)
+(define *f-scan-eq* #f)
+(define *f-scan-range* #f)
+(define *f-scan-ge* #f)
+(define *f-scan-le* #f)
+(define *f-scan-and2-ee* #f)
+(define *f-scan-and2-er* #f)
+(define *f-scan-and2-rg* #f)
+(define *f-scan-and2-eg* #f)
+(define *f-scan-and4* #f)
+(define *f-cnt-eq* #f)
+(define *f-cnt-range* #f)
+(define *f-cnt-and2-er* #f)
+(define *f-agg-status* #f)
+(define *f-agg-out-at* #f)
+
+(define (default-ext-path)
+  (let ((e (getenv "ADB_NATIVE_EXT")))
+    (if (and e (not (string=? e "")))
+        e
+        "native/libadaptive_db_ext.so")))
+
+(define (adb-native-load . opt-path)
+  (set! *adb-native-tried* #t)
+  (let ((dis (getenv "ADB_DISABLE_NATIVE")))
+    (if (and dis (string=? dis "1"))
+        (begin (set! *adb-native-ok* #f) #f)
+        (let ((p (if (pair? opt-path) (car opt-path) (default-ext-path))))
+          (if (not (file-exists? p))
+              (begin (set! *adb-native-ok* #f) #f)
+              (try
+                (begin
+                  (require "std/ffi" all:)
+                  (let* ((lib (c-load p))
+                         (abi-fn (c-func lib "adb_c_abi_version" "() -> Int")))
+                    (if (and (procedure? abi-fn) (= (abi-fn) 1))
+                        (begin
+                          (set! *c-handle* c-handle)
+                          (set! *c-close!* c-close!)
+                          (set! *c-opaque->int* c-opaque->int)
+                          (set! *f-seg-free* (c-func lib "adb_c_seg_free" "(Opaque) -> Void"))
+                          (set! *f-bld-new* (c-func lib "adb_c_seg_builder_new" "(Int) -> Opaque"))
+                          (set! *f-bld-push* (c-func lib "adb_c_seg_builder_push" "(Opaque Int Int Int Int Int String) -> Int"))
+                          (set! *f-bld-finish* (c-func lib "adb_c_seg_builder_finish" "(Opaque) -> Opaque"))
+                          (set! *f-load-csv* (c-func lib "adb_c_seg_load_csv" "(String Int) -> Opaque"))
+                          (set! *f-list-len* (c-func lib "adb_c_seg_list_len" "(Opaque) -> Int"))
+                          (set! *f-list-take* (c-func lib "adb_c_seg_list_take" "(Opaque Int) -> Opaque"))
+                          (set! *f-list-free* (c-func lib "adb_c_seg_list_free" "(Opaque) -> Void"))
+                          (set! *f-meta-at* (c-func lib "adb_c_seg_meta_at" "(Handle:adb-seg Int) -> Int"))
+                          (set! *f-find-pk* (c-func lib "adb_c_seg_find_pk" "(Handle:adb-seg Int) -> Int"))
+                          (set! *f-col-i64* (c-func lib "adb_c_seg_col_i64" "(Handle:adb-seg Int Int) -> Int"))
+                          (set! *f-row-tag* (c-func lib "adb_c_seg_row_tag" "(Handle:adb-seg Int) -> String"))
+                          (set! *f-last-scanned* (c-func lib "adb_c_last_scanned" "() -> Int"))
+                          (set! *f-res-idx-at* (c-func lib "adb_c_res_idx_at" "(Int) -> Int"))
+                          (set! *f-scan-all* (c-func lib "adb_c_seg_scan_all" "(Handle:adb-seg) -> Int"))
+                          (set! *f-scan-eq* (c-func lib "adb_c_seg_scan_eq" "(Handle:adb-seg Int Int String) -> Int"))
+                          (set! *f-scan-range* (c-func lib "adb_c_seg_scan_range" "(Handle:adb-seg Int Int Int) -> Int"))
+                          (set! *f-scan-ge* (c-func lib "adb_c_seg_scan_ge" "(Handle:adb-seg Int Int) -> Int"))
+                          (set! *f-scan-le* (c-func lib "adb_c_seg_scan_le" "(Handle:adb-seg Int Int) -> Int"))
+                          (set! *f-scan-and2-ee* (c-func lib "adb_c_seg_scan_and2_eq_eq" "(Handle:adb-seg Int Int String Int Int String) -> Int"))
+                          (set! *f-scan-and2-er* (c-func lib "adb_c_seg_scan_and2_eq_range" "(Handle:adb-seg Int Int String Int Int Int) -> Int"))
+                          (set! *f-scan-and2-rg* (c-func lib "adb_c_seg_scan_and2_range_ge" "(Handle:adb-seg Int Int Int Int Int) -> Int"))
+                          (set! *f-scan-and2-eg* (c-func lib "adb_c_seg_scan_and2_eq_ge" "(Handle:adb-seg Int Int String Int Int) -> Int"))
+                          (set! *f-scan-and4* (c-func lib "adb_c_seg_scan_and4" "(Handle:adb-seg Int Int Int Int Int String Int Int) -> Int"))
+                          (set! *f-cnt-eq* (c-func lib "adb_c_seg_count_eq" "(Handle:adb-seg Int Int String) -> Int"))
+                          (set! *f-cnt-range* (c-func lib "adb_c_seg_count_range" "(Handle:adb-seg Int Int Int) -> Int"))
+                          (set! *f-cnt-and2-er* (c-func lib "adb_c_seg_count_and2_eq_range" "(Handle:adb-seg Int Int String Int Int Int) -> Int"))
+                          (set! *f-agg-status* (c-func lib "adb_c_seg_agg_status" "(Handle:adb-seg Int Int Int Int Int) -> Int"))
+                          (set! *f-agg-out-at* (c-func lib "adb_c_agg_out_at" "(Int) -> Int"))
+                          (set! *adb-native-ok* #t)
+                          #t)
+                        (begin (set! *adb-native-ok* #f) #f))))
+                (catch (e)
+                  (set! *adb-native-ok* #f)
+                  #f)))))))
+
+(define (adb-native-enabled?)
+  (when (not *adb-native-tried*)
+    (adb-native-load))
+  *adb-native-ok*)
+
+(define (wrap-seg-ptr ptr)
+  (*c-handle* ptr *f-seg-free* "adb-seg"))
+
+(define (adb-seg-builder-new cap)
+  (*f-bld-new* cap))
+
+(define (adb-seg-builder-push b id ts tenant status amount tag)
+  (*f-bld-push* b id ts tenant status amount tag))
+
+(define (adb-seg-builder-finish b)
+  (wrap-seg-ptr (*f-bld-finish* b)))
+
+(define (adb-seg-load-csv path chunk-size)
+  (define lst (*f-load-csv* path chunk-size))
+  (if (= (*c-opaque->int* lst) 0)
+      (error "adb-seg-load-csv: failed to load" path)
+      (let* ((n (*f-list-len* lst))
+             (out (make-vector n #f)))
+        (let loop ((i 0))
+          (when (< i n)
+            (vector-set! out i (wrap-seg-ptr (*f-list-take* lst i)))
+            (loop (+ i 1))))
+        (*f-list-free* lst)
+        out)))
+
+(define (adb-seg-meta h)
+  (define v (make-vector 17 0))
+  (let loop ((i 0))
+    (when (< i 17)
+      (vector-set! v i (*f-meta-at* h i))
+      (loop (+ i 1))))
+  v)
+
+(define (adb-seg-free! h)
+  (*c-close!* h))
+
+(define (adb-seg-find-pk h id)
+  (define idx (*f-find-pk* h id))
+  (if (< idx 0) #f idx))
+
+(define (adb-seg-row-ref h i)
+  (list (*f-col-i64* h 0 i)
+        (*f-col-i64* h 1 i)
+        (*f-col-i64* h 2 i)
+        (*f-col-i64* h 3 i)
+        (*f-col-i64* h 4 i)
+        (*f-row-tag* h i)))
+
+(define (adb-seg-col-ref h col-idx i)
+  (if (= col-idx 5)
+      (*f-row-tag* h i)
+      (*f-col-i64* h col-idx i)))
+
+(define (adb-seg-col-vec h col-idx nrows)
+  (define v (make-vector nrows (if (= col-idx 5) "" 0)))
+  (if (= col-idx 5)
+      (let loop ((i 0))
+        (when (< i nrows)
+          (vector-set! v i (*f-row-tag* h i))
+          (loop (+ i 1))))
+      (let loop ((i 0))
+        (when (< i nrows)
+          (vector-set! v i (*f-col-i64* h col-idx i))
+          (loop (+ i 1)))))
+  v)
+
+(define (visit-scan-res h cnt visit)
+  (let loop ((k 0))
+    (when (< k cnt)
+      (define idx (*f-res-idx-at* k))
+      (visit (list (*f-col-i64* h 0 idx)
+                   (*f-col-i64* h 1 idx)
+                   (*f-col-i64* h 2 idx)
+                   (*f-col-i64* h 3 idx)
+                   (*f-col-i64* h 4 idx)
+                   (*f-row-tag* h idx)))
+      (loop (+ k 1))))
+  (*f-last-scanned*))
+
+(define (adb-seg-scan-all h visit)
+  (visit-scan-res h (*f-scan-all* h) visit))
+
+(define (adb-seg-scan-eq h col val-int val-str visit)
+  (visit-scan-res h (*f-scan-eq* h col val-int val-str) visit))
+
+(define (adb-seg-scan-range h col lo hi visit)
+  (visit-scan-res h (*f-scan-range* h col lo hi) visit))
+
+(define (adb-seg-scan-ge h col lo visit)
+  (visit-scan-res h (*f-scan-ge* h col lo) visit))
+
+(define (adb-seg-scan-le h col hi visit)
+  (visit-scan-res h (*f-scan-le* h col hi) visit))
+
+(define (adb-seg-scan-and2-eq-eq h c1 v1 s1 c2 v2 s2 visit)
+  (visit-scan-res h (*f-scan-and2-ee* h c1 v1 s1 c2 v2 s2) visit))
+
+(define (adb-seg-scan-and2-eq-range h c1 v1 s1 c2 lo hi visit)
+  (visit-scan-res h (*f-scan-and2-er* h c1 v1 s1 c2 lo hi) visit))
+
+(define (adb-seg-scan-and2-range-ge h c1 lo hi c2 v2 visit)
+  (visit-scan-res h (*f-scan-and2-rg* h c1 lo hi c2 v2) visit))
+
+(define (adb-seg-scan-and2-eq-ge h c1 v1 s1 c2 v2 visit)
+  (visit-scan-res h (*f-scan-and2-eg* h c1 v1 s1 c2 v2) visit))
+
+(define (adb-seg-scan-and4 h c1 v1 c2 v2 c3 s3 c4 lo4 visit)
+  (visit-scan-res h (*f-scan-and4* h c1 v1 c2 v2 c3 s3 c4 lo4) visit))
+
+(define (adb-seg-count-eq h col val-int val-str)
+  (define c (*f-cnt-eq* h col val-int val-str))
+  (cons c (*f-last-scanned*)))
+
+(define (adb-seg-count-range h col lo hi)
+  (define c (*f-cnt-range* h col lo hi))
+  (cons c (*f-last-scanned*)))
+
+(define (adb-seg-count-and2-eq-range h c1 v1 s1 c2 lo hi)
+  (define c (*f-cnt-and2-er* h c1 v1 s1 c2 lo hi))
+  (cons c (*f-last-scanned*)))
+
+(define (adb-seg-agg-status h ts-lo ts-hi amt-lo s1 s2)
+  (*f-agg-status* h ts-lo ts-hi amt-lo s1 s2)
+  (vector (*f-agg-out-at* 0)
+          (*f-agg-out-at* 1)
+          (*f-agg-out-at* 2)
+          (*f-agg-out-at* 3)
+          (*f-agg-out-at* 4)))

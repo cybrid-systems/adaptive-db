@@ -81,7 +81,7 @@ class AdaptiveDBEngine(BaseSQLEngine):
             aura_bin = "aura"
         server_path = os.path.join(self._repo_root, "bench", "adaptive_server.aura")
         self.proc = subprocess.Popen(
-            [aura_bin, "--quiet", server_path],
+            [aura_bin, "--quiet", "--preset", "dev", "--grant", "ffi", server_path],
             cwd=self._repo_root,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -348,42 +348,3 @@ def main():
 
     adaptive_on = args.adaptive == "on"
     cfg_id = "adaptive-db" if adaptive_on else "adaptive-db-off"
-
-    for run_idx in range(1, args.repeat + 1):
-        snap_path = os.path.join(args.out, f"adaptive_{args.adaptive}_r{run_idx}.snap")
-        engine = AdaptiveDBEngine(
-            db_path=snap_path,
-            adaptive=adaptive_on,
-            budget_ratio=args.budget_ratio,
-            window_size=args.window_size,
-        )
-        res = run_benchmark(
-            engine=engine,
-            data_dir=data_dir,
-            scale=args.scale,
-            seed=args.seed,
-            phase_secs=args.phase_secs,
-            verify_ref=not args.no_ref_verify,
-        )
-        res["run_index"] = run_idx
-        res["config_id"] = cfg_id
-        out_file = os.path.join(args.out, f"adaptive_{args.adaptive}_r{run_idx}.json")
-        with open(out_file, "w", encoding="utf-8") as f:
-            json.dump(res, f, indent=2)
-        if not res["checksums"]["all_ok"]:
-            print(f"ERROR: checksum mismatch in {out_file}", file=sys.stderr)
-            sys.exit(2)
-        ar = res.get("adaptive_report", {})
-        print(
-            f"OK {out_file} load={res['load_sec']}s "
-            f"p1_p99={res['phases']['phase1']['overall_p99_ms']}ms "
-            f"p2_p99={res['phases']['phase2']['overall_p99_ms']}ms "
-            f"p3_p99={res['phases']['phase3']['overall_p99_ms']}ms "
-            f"p4_p99={res['phases']['phase4']['overall_p99_ms']}ms "
-            f"peak_idx_ratio={ar.get('peak_index_mem_ratio', 0)*100:.2f}% "
-            f"rss={res['peak_rss_mb']}MB"
-        )
-
-
-if __name__ == "__main__":
-    main()

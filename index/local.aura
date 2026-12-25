@@ -27,8 +27,10 @@
   (string-append col ":" (symbol->string kind)))
 
 (define (segment-data-bytes seg)
-  ;; 6 columns per row, ~48 bytes/row logical data footprint
-  (* (segment-nrows seg) 48))
+  ;; 6 columns per row (~48 bytes/row logical footprint, or actual native bytes if larger)
+  (let ((nb (segment-native-bytes seg))
+        (est (* (segment-nrows seg) 48)))
+    (if (and nb (> nb est)) nb est)))
 
 ;; Build a hash or inverted index: val -> vector of ascending row indices
 (define (build-posting-map vec n)

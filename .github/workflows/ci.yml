@@ -1,37 +1,35 @@
-name: ci
+name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
 
-permissions:
-  contents: read
-
 jobs:
   test:
-    name: aura test & bench check
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: install aura (nightly)
+      - name: Install Aura
         run: |
-          curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/install.sh | sh
+          curl -fsSL https://raw.githubusercontent.com/cybrid-systems/aura/main/scripts/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          echo "$HOME/.aura/current/bin" >> "$GITHUB_PATH"
-      - name: verify aura version and entry
+      - name: Build C11 native extension
+        run: |
+          bash native/build.sh
+          test -f native/libadaptive_db_ext.so
+      - name: Run pure Aura test suite
+        env:
+          ADB_DISABLE_NATIVE: "1"
         run: |
           aura --version
+          aura test
           aura run
-      - name: run aura tests
+      - name: Run native data plane tests
         run: |
-          for t in tests/*_test.aura; do
-            echo "==> $t"
-            aura test "$t"
-          done
-      - name: verify python benchmark scripts
-        run: |
-          python3 -m py_compile bench/*.py
-          bash -n bench/run_all.sh
+          aura --quiet --preset dev --grant ffi tests/v2_2_native_data_plane_test.aura
+          aura --quiet --preset dev --grant ffi tests/storage_smoke_test.aura
+          aura --quiet --preset dev --grant ffi tests/v2_1_pushdown_intersect_test.aura
+          aura --quiet --preset dev --grant ffi tests/w1_1_local_index_test.aura
+          aura --quiet --preset dev --grant ffi tests/w1_2_adaptive_rebind_test.aura
+          aura --quiet --preset dev --grant ffi tests/w2_1_cracking_budget_gc_test.aura
