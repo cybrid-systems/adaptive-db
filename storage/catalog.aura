@@ -1,0 +1,45 @@
+; storage/catalog.aura — immutable catalog snapshot + atomic publish
+; (require "storage/catalog" all:)
+
+(export catalog-new catalog-delta catalog-segments catalog-version
+        catalog-with-delta catalog-add-segment
+        catalog-total-rows)
+
+(require "storage/delta" all:)
+(require "storage/segment" all:)
+
+;; Catalog snapshot is a hash. Publishing replaces the db's catalog pointer.
+
+(define (catalog-new)
+  (define c (make-hash))
+  (hash-set! c "delta" (delta-new))
+  (hash-set! c "segments" '())      ;; newest at front or oldest at front? oldest-first for scan order
+  (hash-set! c "version" 0)
+  c)
+
+(define (catalog-delta c) (hash-ref c "delta"))
+(define (catalog-segments c) (hash-ref c "segments"))
+(define (catalog-version c) (hash-ref c "version"))
+
+(define (catalog-with-delta c delta)
+  (define n (make-hash))
+  (hash-set! n "delta" delta)
+  (hash-set! n "segments" (hash-ref c "segments"))
+  (hash-set! n "version" (+ (hash-ref c "version") 1))
+  n)
+
+(define (catalog-add-segment c seg new-delta)
+  (define n (make-hash))
+  ;; Keep segments oldest-first so scan order is chronological.
+  (hash-set! n "segments" (append (hash-ref c "segments") (list seg)))
+  (hash-set! n "delta" new-delta)
+  (hash-set! n "version" (+ (hash-ref c "version") 1))
+  n)
+
+(define (catalog-total-rows c)
+  (define segs (hash-ref c "segments"))
+  (define (seg-sum lst acc)
+    (if (null? lst)
+        acc
+        (seg-sum (cdr lst) (+ acc (segment-nrows (car lst))))))
+  (+ (seg-sum segs 0) (delta-len (hash-ref c "delta"))))

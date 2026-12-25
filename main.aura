@@ -1,4 +1,17 @@
-; aura run in the package checkout loads the module the way a consumer does.
-(require "greet" all:)
-(display (greet "aura"))
+; aura run — smoke the storage baseline
+(require "db" all:)
+(require "storage/schema" all:)
+
+(define db (db-open ":memory:"))
+(db-insert db (make-row 1 1000 7 0 100 "web"))
+(db-insert db (make-row 2 1001 7 1 200 "ios"))
+(db-insert db (make-row 3 1002 3 0 50 "web"))
+(define got (db-query db (list 'eq "tenant_id" 7)))
+(display "rows=")
+(display (db-row-count db))
+(display " match=")
+(display (length got))
+(display " checksum=")
+(display (db-checksum db))
 (newline)
+(db-close db)

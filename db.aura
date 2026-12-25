@@ -1,0 +1,196 @@
+; db.aura — public adaptive-db API
+; (require "db" all:)
+
+(export db-open db-insert db-query db-snapshot db-close
+        db-scan-all db-scan-all-pred db-stats db-catalog
+        db-row-count db-freeze-delta!
+        db-checksum
+        make-row)
+
+(require "std/fs" all:)
+(require "storage/schema" all:)
+(require "storage/delta" all:)
+(require "storage/segment" all:)
+(require "storage/catalog" all:)
+(require "storage/persist" all:)
+(require "index/zonemap" all:)
+
+;; Fast counter vector:
+;; 0: zonemap_excludes
+;; 1: rows_scanned
+;; 2: queries
+;; 3: inserts
+;; 4: segments_created
+(define (make-counts)
+  (vector 0 0 0 0 0))
+
+(define (db-open path)
+  (define db (make-hash))
+  (hash-set! db "path" path)
+  (hash-set! db "closed" #f)
+  (hash-set! db "_counts" (make-counts))
+  (define manifest
+    (if (and (string? path)
+             (not (string=? path ""))
+             (not (string=? path ":memory:")))
+        (path-join path "manifest.txt")
+        #f))
+  (define cat
+    (if (and manifest (file-exists? manifest))
+        (persist-load path)
+        (catalog-new)))
+  (hash-set! db "catalog" cat)
+  (hash-set! db "_delta" (catalog-delta cat))
+  db)
+
+(define (db-catalog db) (hash-ref db "catalog"))
+
+(define (db-publish! db catalog)
+  (hash-set! db "catalog" catalog)
+  (hash-set! db "_delta" (catalog-delta catalog))
+  catalog)
+
+(define (db-freeze-delta! db)
+  (define cat (hash-ref db "catalog"))
+  (define delta (catalog-delta cat))
+  (define n (delta-len delta))
+  (when (> n 0)
+    (define cols (delta-freeze-columns delta))
+    (define seg (segment-from-columns cols))
+    (define new-delta (delta-new))
+    (define new-cat (catalog-add-segment cat seg new-delta))
+    (define cnts (hash-ref db "_counts"))
+    (vector-set! cnts 4 (+ (vector-ref cnts 4) 1))
+    (db-publish! db new-cat))
+  db)
+
+(define (db-insert db row)
+  (when (hash-ref db "closed")
+    (error "db-insert: closed"))
+  (define delta (hash-ref db "_delta"))
+  (when (>= (vector-ref delta 0) SEGMENT-ROWS)
+    (db-freeze-delta! db)
+    (set! delta (hash-ref db "_delta")))
+  (define idx (delta-append! delta row))
+  (define cnts (hash-ref db "_counts"))
+  (vector-set! cnts 3 (+ (vector-ref cnts 3) 1))
+  (when (>= (+ idx 1) SEGMENT-ROWS)
+    (db-freeze-delta! db))
+  #t)
+
+(define (db-query-pk cat cnts id collect)
+  (define delta (catalog-delta cat))
+  (define idx (delta-find-pk delta id))
+  (when idx
+    (vector-set! cnts 1 (+ (vector-ref cnts 1) 1))
+    (collect (delta-row-ref delta idx)))
+  (let loop ((segs (catalog-segments cat)))
+    (when (not (null? segs))
+      (define seg (car segs))
+      (define zm (segment-zonemap seg))
+      (if (zonemap-exclude? zm (list 'pk id))
+          (begin
+            (vector-set! cnts 0 (+ (vector-ref cnts 0) 1))
+            (loop (cdr segs)))
+          (begin
+            (define i (segment-find-pk seg id))
+            (if i
+                (begin
+                  (vector-set! cnts 1 (+ (vector-ref cnts 1) 1))
+                  (collect (segment-row-ref seg i))
+                  (loop (cdr segs)))
+                (loop (cdr segs))))))))
+
+(define (db-query-scan cat cnts pred collect)
+  ;; Scan oldest segment first, then delta. With collect=cons and a final
+  ;; reverse, result order is chronological (segment rows then delta rows).
+  (let loop ((segs (catalog-segments cat)))
+    (when (not (null? segs))
+      (define seg (car segs))
+      (define zm (segment-zonemap seg))
+      (if (zonemap-exclude? zm pred)
+          (begin
+            (vector-set! cnts 0 (+ (vector-ref cnts 0) 1))
+            (loop (cdr segs)))
+          (begin
+            (define scanned (segment-scan seg pred collect))
+            (vector-set! cnts 1 (+ (vector-ref cnts 1) scanned))
+            (loop (cdr segs))))))
+  (define delta (catalog-delta cat))
+  (define scanned-d (delta-scan delta pred collect))
+  (vector-set! cnts 1 (+ (vector-ref cnts 1) scanned-d)))
+
+(define (db-query db pred)
+  (when (hash-ref db "closed")
+    (error "db-query: closed"))
+  (define cat (hash-ref db "catalog"))
+  (define cnts (hash-ref db "_counts"))
+  (vector-set! cnts 2 (+ (vector-ref cnts 2) 1))
+  (define results '())
+  (define (collect r)
+    (set! results (cons r results)))
+  (cond
+    ((and (pair? pred) (eq? (car pred) 'pk))
+     (db-query-pk cat cnts (car (cdr pred)) collect))
+    (else
+     (db-query-scan cat cnts pred collect)))
+  (reverse results))
+
+;; Full-scan reference implementation (bypasses ZoneMap and any indexes)
+(define (db-scan-all-pred db pred)
+  (define cat (hash-ref db "catalog"))
+  (define results '())
+  (define (collect r)
+    (set! results (cons r results)))
+  (let loop ((segs (catalog-segments cat)))
+    (when (not (null? segs))
+      (segment-scan (car segs) pred collect)
+      (loop (cdr segs))))
+  (delta-scan (catalog-delta cat) pred collect)
+  (reverse results))
+
+(define (db-scan-all db)
+  (db-scan-all-pred db 'true))
+
+(define (db-row-count db)
+  (catalog-total-rows (hash-ref db "catalog")))
+
+(define (db-checksum db)
+  (define cat (hash-ref db "catalog"))
+  (define (seg-sum segs acc)
+    (if (null? segs)
+        acc
+        (seg-sum (cdr segs) (+ acc (segment-checksum (car segs))))))
+  (+ (seg-sum (catalog-segments cat) 0)
+     (delta-checksum (catalog-delta cat))))
+
+(define (db-stats db)
+  (define cat (hash-ref db "catalog"))
+  (define cnts (hash-ref db "_counts"))
+  (define out (make-hash))
+  (hash-set! out "segments" (length (catalog-segments cat)))
+  (hash-set! out "delta_rows" (delta-len (catalog-delta cat)))
+  (hash-set! out "rows" (catalog-total-rows cat))
+  (hash-set! out "zonemap_excludes" (vector-ref cnts 0))
+  (hash-set! out "rows_scanned" (vector-ref cnts 1))
+  (hash-set! out "queries" (vector-ref cnts 2))
+  (hash-set! out "inserts" (vector-ref cnts 3))
+  (hash-set! out "segments_created" (vector-ref cnts 4))
+  (hash-set! out "catalog_version" (catalog-version cat))
+  (hash-set! out "persist_level" (persist-level))
+  out)
+
+(define (db-snapshot db)
+  (when (hash-ref db "closed")
+    (error "db-snapshot: closed"))
+  (define path (hash-ref db "path"))
+  (when (or (not path) (string=? path "") (string=? path ":memory:"))
+    (error "db-snapshot: need a filesystem path"))
+  (when (not (file-exists? path))
+    (make-directory path))
+  (persist-save path (hash-ref db "catalog"))
+  #t)
+
+(define (db-close db)
+  (hash-set! db "closed" #t)
+  #t)

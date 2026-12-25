@@ -1,0 +1,59 @@
+; storage/schema.aura — events table constants and row helpers
+; (require "storage/schema" all:)
+
+(export SEGMENT-ROWS DELTA-HINT-ROWS
+        COL-ID COL-TS COL-TENANT COL-STATUS COL-AMOUNT COL-TAG
+        col-name col-index
+        row-id row-ts row-tenant row-status row-amount row-tag
+        make-row
+        TAGS TAG-COUNT)
+
+;; Full Segment capacity (acceptance: exactly 65536 rows when full).
+(define SEGMENT-ROWS 65536)
+;; Design mentions an 8K Delta hint; freeze still happens at SEGMENT-ROWS.
+(define DELTA-HINT-ROWS 8192)
+
+(define COL-ID 0)
+(define COL-TS 1)
+(define COL-TENANT 2)
+(define COL-STATUS 3)
+(define COL-AMOUNT 4)
+(define COL-TAG 5)
+
+(define (col-name i)
+  (cond ((= i COL-ID) "id")
+        ((= i COL-TS) "ts")
+        ((= i COL-TENANT) "tenant_id")
+        ((= i COL-STATUS) "status")
+        ((= i COL-AMOUNT) "amount")
+        ((= i COL-TAG) "tag")
+        (else (error "col-name: bad index" i))))
+
+(define (col-index name)
+  (cond ((string=? name "id") COL-ID)
+        ((string=? name "ts") COL-TS)
+        ((string=? name "tenant_id") COL-TENANT)
+        ((string=? name "status") COL-STATUS)
+        ((string=? name "amount") COL-AMOUNT)
+        ((string=? name "tag") COL-TAG)
+        (else (error "col-index: unknown column" name))))
+
+;; Row = (id ts tenant_id status amount tag)
+(define (make-row id ts tenant status amount tag)
+  (list id ts tenant status amount tag))
+
+(define (row-id r) (car r))
+(define (row-ts r) (car (cdr r)))
+(define (row-tenant r) (car (cdr (cdr r))))
+(define (row-status r) (car (cdr (cdr (cdr r)))))
+(define (row-amount r) (car (cdr (cdr (cdr (cdr r))))))
+(define (row-tag r) (car (cdr (cdr (cdr (cdr (cdr r)))))))
+
+;; Fixed tag dictionary domain (20 values) used by data generator & encoding.
+(define TAGS
+  (vector "web" "ios" "android" "api" "batch"
+          "email" "sms" "push" "webhook" "cron"
+          "partner-a" "partner-b" "partner-c" "ads" "organic"
+          "referral" "support" "billing" "risk" "other"))
+
+(define TAG-COUNT (vector-length TAGS))
