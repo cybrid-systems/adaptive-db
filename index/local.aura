@@ -354,8 +354,13 @@
                           (let ((v (local-index-lookup-eq idx (car (cdr (cdr p))))))
                             (when (eq? (local-index-kind idx) 'ordered)
                               (sort-int-vec! v))
-                            (set! scanned (+ scanned (vector-length v)))
-                            (set! cand (if cand (intersect-sorted-vecs cand v) v))))))
+                            (if (not cand)
+                                (begin
+                                  (set! cand v)
+                                  (set! scanned (vector-length v)))
+                                (when (< (vector-length v) (vector-length cand))
+                                  (set! cand v)
+                                  (set! scanned (vector-length v))))))))
                      ((and (pair? p) (eq? (car p) 'range))
                       (let ((idx (find-range-index idx-map (car (cdr p)))))
                         (when idx

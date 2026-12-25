@@ -1,0 +1,89 @@
+; control/observe.aura — low-overhead sliding-window workload observer
+; (require "control/observe" all:)
+
+(export observer-new observer-record-query! observer-should-decide?
+        observer-reset-window! observer-pred-signature
+        observer-top-scan-pred observer-hot-segments
+        observer-total-queries observer-window-size observer-set-window-size!)
+
+;; Extract canonical predicate signature string in O(1)
+(define (observer-pred-signature pred)
+  (cond
+    ((not (pair? pred)) "scan:all")
+    ((eq? (car pred) 'pk) "pk:id")
+    ((eq? (car pred) 'eq) (string-append "eq:" (car (cdr pred))))
+    ((eq? (car pred) 'range) (string-append "range:" (car (cdr pred))))
+    ((eq? (car pred) 'ge) (string-append "ge:" (car (cdr pred))))
+    ((eq? (car pred) 'le) (string-append "le:" (car (cdr pred))))
+    ((eq? (car pred) 'in) (string-append "in:" (car (cdr pred))))
+    ((eq? (car pred) 'and)
+     (let loop ((ps (cdr pred)) (acc "and"))
+       (if (null? ps)
+           acc
+           (loop (cdr ps)
+                 (string-append acc "+" (observer-pred-signature (car ps)))))))
+    (else "other")))
+
+;; Observer flat vector:
+;;   0: window-size (queries per decision window)
+;;   1: window-queries (counter in current window)
+;;   2: total-queries
+;;   3: sig-counts hash (sig -> count in current window)
+;;   4: sig-scan-counts hash (sig -> unindexed scan count in current window)
+;;   5: sig-pred-sample hash (sig -> last concrete pred seen)
+;;   6: seg-hits hash (seg-id -> access count in current window)
+;;   7: window-id
+(define (observer-new window-size)
+  (vector window-size 0 0 (make-hash) (make-hash) (make-hash) (make-hash) 0))
+
+(define (observer-total-queries obs) (vector-ref obs 2))
+(define (observer-window-size obs) (vector-ref obs 0))
+(define (observer-set-window-size! obs w) (vector-set! obs 0 w))
+
+(define (observer-record-query! obs pred scanned-rows used-index? hot-seg-id)
+  (define sig (observer-pred-signature pred))
+  (define sc (vector-ref obs 3))
+  (hash-set! sc sig (+ (hash-ref sc sig 0) 1))
+  (when (not used-index?)
+    (define ssc (vector-ref obs 4))
+    (hash-set! ssc sig (+ (hash-ref ssc sig 0) 1)))
+  (hash-set! (vector-ref obs 5) sig pred)
+  (when hot-seg-id
+    (define sh (vector-ref obs 6))
+    (hash-set! sh hot-seg-id (+ (hash-ref sh hot-seg-id 0) 1)))
+  (vector-set! obs 1 (+ (vector-ref obs 1) 1))
+  (vector-set! obs 2 (+ (vector-ref obs 2) 1))
+  #t)
+
+(define (observer-should-decide? obs)
+  (>= (vector-ref obs 1) (vector-ref obs 0)))
+
+(define (observer-reset-window! obs)
+  (vector-set! obs 1 0)
+  (vector-set! obs 3 (make-hash))
+  (vector-set! obs 4 (make-hash))
+  (vector-set! obs 5 (make-hash))
+  (vector-set! obs 6 (make-hash))
+  (vector-set! obs 7 (+ (vector-ref obs 7) 1))
+  #t)
+
+;; Returns (list sig scan-count total-count sample-pred) for the hottest unindexed signature, or #f
+(define (observer-top-scan-pred obs min-scans)
+  (define ssc (vector-ref obs 4))
+  (define sc (vector-ref obs 3))
+  (define samples (vector-ref obs 5))
+  (let loop ((ks (hash-keys ssc)) (best-sig #f) (best-cnt 0))
+    (if (null? ks)
+        (if (and best-sig (>= best-cnt min-scans))
+            (list best-sig best-cnt (hash-ref sc best-sig best-cnt) (hash-ref samples best-sig #f))
+            #f)
+        (let* ((k (car ks))
+               (c (hash-ref ssc k 0)))
+          (if (> c best-cnt)
+              (loop (cdr ks) k c)
+              (loop (cdr ks) best-sig best-cnt))))))
+
+;; Returns list of segment IDs touched in the current window (hottest first)
+(define (observer-hot-segments obs)
+  (define sh (vector-ref obs 6))
+  (hash-keys sh))

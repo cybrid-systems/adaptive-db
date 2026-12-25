@@ -1,13 +1,16 @@
 ; db.aura — public adaptive-db API
 ; (require "db" all:)
 
-(export db-open db-insert db-query db-snapshot db-close
+(export db-open db-insert db-query db-query-generic db-query-indexed-fast
+        db-snapshot db-close
         db-scan-all db-scan-all-pred db-stats db-catalog
         db-row-count db-freeze-delta!
         db-checksum
         db-find-segment db-build-index db-build-index-sync
         db-drop-index db-want-index! db-wait-index-builder!
         db-index-memory-bytes db-data-memory-bytes
+        db-set-adaptive! db-adaptive? db-observer db-specializer
+        db-decision-log db-rebind-log db-tick-adaptive!
         make-row)
 
 (require "std/fs" all:)
@@ -19,6 +22,9 @@
 (require "index/zonemap" all:)
 (require "index/local" all:)
 (require "index/builder" all:)
+(require "control/observe" all:)
+(require "control/specialize" all:)
+(require "control/decide" all:)
 
 ;; Fast counter vector:
 ;; 0: zonemap_excludes
@@ -37,6 +43,10 @@
   (hash-set! db "_counts" (make-counts))
   (hash-set! db "_builder" (builder-new))
   (hash-set! db "_desired_indexes" (make-hash))
+  (hash-set! db "_adaptive" #f)
+  (hash-set! db "_observer" (observer-new 16))
+  (hash-set! db "_specializer" (specializer-new))
+  (hash-set! db "_decider" (decider-new))
   (define manifest
     (if (and (string? path)
              (not (string=? path ""))
@@ -52,6 +62,17 @@
   db)
 
 (define (db-catalog db) (hash-ref db "catalog"))
+(define (db-observer db) (hash-ref db "_observer"))
+(define (db-specializer db) (hash-ref db "_specializer"))
+(define (db-adaptive? db) (hash-ref db "_adaptive"))
+(define (db-decision-log db) (decider-log (hash-ref db "_decider")))
+(define (db-rebind-log db) (specializer-log (hash-ref db "_specializer")))
+
+(define (db-set-adaptive! db on?)
+  (hash-set! db "_adaptive" (if on? #t #f))
+  (when on?
+    (specializer-init! (hash-ref db "_specializer")))
+  db)
 
 (define (db-publish! db catalog)
   (hash-set! db "catalog" catalog)
@@ -168,9 +189,10 @@
                   (loop (cdr segs)))
                 (loop (cdr segs))))))))
 
+;; Returns (cons used-index? hot-seg-id)
 (define (db-query-scan cat cnts pred collect)
-  ;; Scan oldest segment first, then delta. Prefer published local indexes
-  ;; on each segment; fall back to ZoneMap + column scan when unavailable.
+  (define any-idx #f)
+  (define last-seg-id #f)
   (let loop ((segs (catalog-segments cat)))
     (when (not (null? segs))
       (define seg (car segs))
@@ -180,9 +202,11 @@
             (vector-set! cnts 0 (+ (vector-ref cnts 0) 1))
             (loop (cdr segs)))
           (begin
+            (set! last-seg-id (segment-id seg))
             (define idx-scanned (segment-query-indexed seg pred collect))
             (if idx-scanned
                 (begin
+                  (set! any-idx #t)
                   (vector-set! cnts 5 (+ (vector-ref cnts 5) 1))
                   (vector-set! cnts 1 (+ (vector-ref cnts 1) idx-scanned)))
                 (begin
@@ -191,14 +215,13 @@
             (loop (cdr segs))))))
   (define delta (catalog-delta cat))
   (define scanned-d (delta-scan delta pred collect))
-  (vector-set! cnts 1 (+ (vector-ref cnts 1) scanned-d)))
+  (vector-set! cnts 1 (+ (vector-ref cnts 1) scanned-d))
+  (cons any-idx last-seg-id))
 
-(define (db-query db pred)
-  (when (hash-ref db "closed")
-    (error "db-query: closed"))
+;; Generic execution path (called directly or as fallback from specialized route)
+(define (db-query-generic db pred)
   (define cat (hash-ref db "catalog"))
   (define cnts (hash-ref db "_counts"))
-  (vector-set! cnts 2 (+ (vector-ref cnts 2) 1))
   (define results '())
   (define (collect r)
     (set! results (cons r results)))
@@ -208,6 +231,41 @@
     (else
      (db-query-scan cat cnts pred collect)))
   (reverse results))
+
+;; Fast indexed dispatch path invoked by mutate:rebind specialized routers
+(define (db-query-indexed-fast db pred)
+  (db-query-generic db pred))
+
+(define (db-tick-adaptive! db)
+  (decider-step! (hash-ref db "_decider")
+                 (hash-ref db "_observer")
+                 (hash-ref db "_specializer")
+                 db
+                 db-build-index
+                 db-want-index!
+                 db-wait-index-builder!
+                 db-query-generic
+                 db-query-indexed-fast))
+
+(define (db-query db pred)
+  (when (hash-ref db "closed")
+    (error "db-query: closed"))
+  (define cnts (hash-ref db "_counts"))
+  (vector-set! cnts 2 (+ (vector-ref cnts 2) 1))
+  (if (not (hash-ref db "_adaptive"))
+      (db-query-generic db pred)
+      (let* ((sc0 (vector-ref cnts 1))
+             (ih0 (vector-ref cnts 5))
+             (res (specializer-route-call (hash-ref db "_specializer") db pred db-query-generic db-query-indexed-fast))
+             (scanned (- (vector-ref cnts 1) sc0))
+             (used-idx (> (vector-ref cnts 5) ih0))
+             (obs (hash-ref db "_observer"))
+             (segs (catalog-segments (hash-ref db "catalog")))
+             (hot-sid (if (null? segs) #f (segment-id (car (reverse segs))))))
+        (observer-record-query! obs pred scanned used-idx hot-sid)
+        (when (observer-should-decide? obs)
+          (db-tick-adaptive! db))
+        res)))
 
 ;; Full-scan reference implementation (bypasses ZoneMap and all local indexes)
 (define (db-scan-all-pred db pred)
@@ -241,6 +299,7 @@
   (define cat (hash-ref db "catalog"))
   (define cnts (hash-ref db "_counts"))
   (define b (hash-ref db "_builder"))
+  (define sp (hash-ref db "_specializer"))
   (define out (make-hash))
   (hash-set! out "segments" (length (catalog-segments cat)))
   (hash-set! out "delta_rows" (delta-len (catalog-delta cat)))
@@ -255,6 +314,10 @@
   (hash-set! out "data_memory_bytes" (db-data-memory-bytes db))
   (hash-set! out "builder_pending" (builder-pending-count b))
   (hash-set! out "builder_completed" (builder-completed-count b))
+  (hash-set! out "adaptive" (hash-ref db "_adaptive"))
+  (hash-set! out "rebind_count" (specializer-rebind-count sp))
+  (hash-set! out "reject_count" (specializer-reject-count sp))
+  (hash-set! out "active_sig" (specializer-active-sig sp))
   (hash-set! out "catalog_version" (catalog-version cat))
   (hash-set! out "persist_level" (persist-level))
   out)

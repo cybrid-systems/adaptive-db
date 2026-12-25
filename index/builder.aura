@@ -11,8 +11,6 @@
 (require "storage/segment" all:)
 (require "index/local" all:)
 
-;; Copy-on-write immutable map update so concurrent readers holding an old
-;; segment-indexes reference never observe partial mutation.
 (define (hash-copy-with h key val)
   (define nh (make-hash))
   (let loop ((ks (hash-keys h)))
@@ -61,14 +59,16 @@
                     (+ acc (if (and idx (vector? idx)) (local-index-bytes idx) 0))))))))
 
 ;; Builder state vector:
-;;   0: task channel (carries lightweight scalar tuples: (seg-id col kind))
+;;   0: task channel (carries pure integer task-id, or -1 for stop)
 ;;   1: fiber handle (#f if not started)
 ;;   2: pending count
 ;;   3: completed count
 ;;   4: running? (#t/#f)
-;;   5: seg-registry hash (seg-id -> seg reference, shared via closure)
+;;   5: seg-registry vector (seg-id -> seg)
+;;   6: task-slots vector (task-id mod 1024 -> (vector seg-id col kind))
+;;   7: next-task-id
 (define (builder-new)
-  (vector (channel:create 256) #f 0 0 #f (make-vector 4096 #f)))
+  (vector (channel:create 256) #f 0 0 #f (make-vector 4096 #f) (make-vector 1024 #f) 0))
 
 (define (builder-pending-count b) (vector-ref b 2))
 (define (builder-completed-count b) (vector-ref b 3))
@@ -82,37 +82,42 @@
     (vector-set! b 4 #t)
     (define ch (vector-ref b 0))
     (define reg (vector-ref b 5))
+    (define slots (vector-ref b 6))
     (define f
       (fiber:spawn
         (lambda ()
           (let loop ()
-            (define task (channel:recv ch))
-            (when (and task (not (eq? task 'stop)))
-              (let* ((seg-id (car task))
-                     (col (car (cdr task)))
-                     (kind (car (cdr (cdr task))))
-                     (seg (vector-ref reg seg-id)))
-                (when seg
-                  ;; Build purely from immutable Segment columns, then atomic publish
-                  (define idx (local-index-build seg col kind))
-                  (builder-publish-index! seg col kind idx))
-                (vector-set! b 3 (+ (vector-ref b 3) 1))
-                (vector-set! b 2 (max 0 (- (vector-ref b 2) 1))))
+            (define tid (channel:recv ch))
+            (when (and (integer? tid) (>= tid 0))
+              (define task (vector-ref slots (modulo tid 1024)))
+              (when task
+                (let* ((seg-id (vector-ref task 0))
+                       (col (vector-ref task 1))
+                       (kind (vector-ref task 2))
+                       (seg (vector-ref reg seg-id)))
+                  (when seg
+                    (define idx (local-index-build seg col kind))
+                    (builder-publish-index! seg col kind idx))))
+              (vector-set! b 3 (+ (vector-ref b 3) 1))
+              (vector-set! b 2 (max 0 (- (vector-ref b 2) 1)))
               (loop))))))
     (vector-set! b 1 f))
   b)
 
 (define (builder-enqueue! b seg col kind)
   (builder-register-segment! b seg)
+  (define tid (vector-ref b 7))
+  (vector-set! b 7 (+ tid 1))
+  (vector-set! (vector-ref b 6) (modulo tid 1024) (vector (segment-id seg) col kind))
   (when (not (vector-ref b 4))
     (builder-start! b))
   (vector-set! b 2 (+ (vector-ref b 2) 1))
-  (channel:send (vector-ref b 0) (list (segment-id seg) col kind))
+  (channel:send (vector-ref b 0) tid)
   #t)
 
 (define (builder-wait-idle! b)
   (when (vector-ref b 4)
-    (channel:send (vector-ref b 0) 'stop)
+    (channel:send (vector-ref b 0) -1)
     (define f (vector-ref b 1))
     (when f (fiber:join f))
     (vector-set! b 1 #f)

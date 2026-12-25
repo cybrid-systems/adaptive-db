@@ -1,0 +1,119 @@
+; control/specialize.aura — Aura mutate:rebind hot-swappable query router with shadow verification & rollback
+; (require "control/specialize" all:)
+
+(export specializer-new specializer-init!
+        specializer-try-rebind! specializer-rollback!
+        specializer-route-call
+        specializer-rebind-count specializer-reject-count
+        specializer-active-sig specializer-log
+        specializer-set-min-interval!
+        build-specialized-body)
+
+(require "std/mutate" all:)
+(require "control/observe" all:)
+
+(define *DEFAULT-ROUTE-BODY*
+  "(lambda (db pred sig-fn generic-fn fast-fn) (generic-fn db pred))")
+
+;; Specializer vector:
+;;   0: initialized? (#t/#f)
+;;   1: active-body (string)
+;;   2: last-good-body (string)
+;;   3: active-sig (string)
+;;   4: rebind-count (int)
+;;   5: reject-count (int)
+;;   6: last-rebind-ts (int)
+;;   7: min-interval-sec (int)
+;;   8: log (list of event hashes, newest first)
+(define (specializer-new)
+  (vector #f *DEFAULT-ROUTE-BODY* *DEFAULT-ROUTE-BODY* "generic" 0 0 0 0 '()))
+
+(define (specializer-rebind-count sp) (vector-ref sp 4))
+(define (specializer-reject-count sp) (vector-ref sp 5))
+(define (specializer-active-sig sp) (vector-ref sp 3))
+(define (specializer-log sp) (reverse (vector-ref sp 8)))
+(define (specializer-set-min-interval! sp sec) (vector-set! sp 7 sec))
+
+(define (sp-log! sp kind sig reason)
+  (define ev (make-hash))
+  (hash-set! ev "ts" (current-time))
+  (hash-set! ev "event" kind)
+  (hash-set! ev "sig" sig)
+  (hash-set! ev "reason" reason)
+  (vector-set! sp 8 (cons ev (vector-ref sp 8))))
+
+(define (specializer-init! sp)
+  (when (not (vector-ref sp 0))
+    (set-code (string-append "(define adaptive-route-query " *DEFAULT-ROUTE-BODY* ")"))
+    (eval-current)
+    (vector-set! sp 0 #t)
+    (vector-set! sp 1 *DEFAULT-ROUTE-BODY*)
+    (vector-set! sp 2 *DEFAULT-ROUTE-BODY*)
+    (vector-set! sp 3 "generic"))
+  sp)
+
+(define (specializer-route-call sp db pred generic-fn fast-fn)
+  (if (vector-ref sp 0)
+      (adaptive-route-query db pred observer-pred-signature generic-fn fast-fn)
+      (generic-fn db pred)))
+
+;; Generate specialized Aura source for a hot predicate signature.
+(define (build-specialized-body sig)
+  (string-append
+   "(lambda (db pred sig-fn generic-fn fast-fn) "
+   "  (if (and (pair? pred) (string=? (sig-fn pred) \"" sig "\")) "
+   "      (fast-fn db pred) "
+   "      (generic-fn db pred)))"))
+
+(define (specializer-rollback! sp reason)
+  (specializer-init! sp)
+  (define prev (vector-ref sp 2))
+  (mutate :rebind "adaptive-route-query" prev reason)
+  (eval-current)
+  (vector-set! sp 1 prev)
+  (sp-log! sp "rollback" (vector-ref sp 3) reason)
+  #t)
+
+;; Attempt a safe mutate:rebind hot swap with shadow verification against generic-fn.
+(define (specializer-try-rebind! sp db sig new-body sample-pred generic-fn fast-fn reason)
+  (specializer-init! sp)
+  (define now (current-time))
+  (define min-int (vector-ref sp 7))
+  (if (and (> (vector-ref sp 4) 0) (< (- now (vector-ref sp 6)) min-int))
+      (begin
+        (sp-log! sp "skip" sig "min-rebind-interval")
+        #f)
+      (begin
+        (define old-body (vector-ref sp 1))
+        (define ref-out (if sample-pred (generic-fn db sample-pred) #f))
+        (define ok
+          (try
+            (let ((rebound (mutate :rebind "adaptive-route-query" new-body reason)))
+              (if (equal? rebound #t)
+                  (begin
+                    (eval-current)
+                    ;; Shadow verification before accepting the rebind
+                    (if sample-pred
+                        (let ((cand-out (adaptive-route-query db sample-pred observer-pred-signature generic-fn fast-fn)))
+                          (equal? cand-out ref-out))
+                        #t))
+                  #f))
+            (catch (e) #f)))
+        (if ok
+            (begin
+              (vector-set! sp 2 old-body)
+              (vector-set! sp 1 new-body)
+              (vector-set! sp 3 sig)
+              (vector-set! sp 4 (+ (vector-ref sp 4) 1))
+              (vector-set! sp 6 now)
+              (sp-log! sp "rebind" sig reason)
+              #t)
+            (begin
+              (vector-set! sp 5 (+ (vector-ref sp 5) 1))
+              (try
+                (begin
+                  (mutate :rebind "adaptive-route-query" old-body "shadow-reject-rollback")
+                  (eval-current))
+                (catch (e) #f))
+              (sp-log! sp "reject" sig (string-append "shadow-mismatch-or-error:" reason))
+              #f)))))

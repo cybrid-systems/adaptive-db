@@ -1,0 +1,73 @@
+; W1-2 adaptive runtime observation + mutate:rebind specialization + shadow rejection/rollback
+(require "db" all:)
+(require "storage/schema" all:)
+(require "storage/segment" all:)
+(require "storage/catalog" all:)
+(require "control/observe" all:)
+(require "control/specialize" all:)
+
+(define (check c msg) (when (not c) (error msg)))
+
+(define db (db-open ":memory:"))
+(define N 3000)
+(define (mk i)
+  (make-row i (+ 1700000000000 i) (+ 1 (modulo (* i 7) 100))
+            (modulo i 5) (modulo (* i 97) 10000)
+            (vector-ref TAGS (modulo i TAG-COUNT))))
+
+(let loop ((i 1)) (when (<= i 1500) (db-insert db (mk i)) (loop (+ i 1))))
+(db-freeze-delta! db)
+(let loop ((i 1501)) (when (<= i N) (db-insert db (mk i)) (loop (+ i 1))))
+(db-freeze-delta! db)
+
+;; Turn adaptive mode ON (zero manual db-build-index calls!)
+(db-set-adaptive! db #t)
+(observer-set-window-size! (db-observer db) 12)
+
+;; Measure initial Phase 2 scan cost before convergence
+(define sample-p2 (list 'and (list 'eq "tenant_id" 7) (list 'eq "status" 3)))
+(define sc0 (hash-ref (db-stats db) "rows_scanned"))
+(define res-init (db-query db sample-p2))
+(define sc1 (hash-ref (db-stats db) "rows_scanned"))
+(define init-scanned (- sc1 sc0))
+(check (= init-scanned N) "initial query scans full table")
+(check (> (length res-init) 0) "sample-p2 has hits")
+(check (equal? res-init (db-scan-all-pred db sample-p2)) "initial matches ref")
+
+;; Run Phase 2 workload queries to trigger automatic index build + mutate:rebind
+(let loop ((k 1))
+  (when (<= k 15)
+    (define p (list 'and (list 'eq "tenant_id" (+ 1 (modulo (* k 11) 100)))
+                         (list 'eq "status" (modulo k 5))))
+    (define got (db-query db p))
+    (check (equal? got (db-scan-all-pred db p)) "phase2 query matches ref")
+    (loop (+ k 1))))
+
+(db-wait-index-builder! db)
+
+;; Verify automatic index creation & mutate:rebind occurred
+(define st (db-stats db))
+(check (> (hash-ref st "index_memory_bytes") 0) "auto-built local indexes")
+(check (>= (hash-ref st "rebind_count") 1) "mutate:rebind occurred")
+(check (string=? (hash-ref st "active_sig") "and+eq:tenant_id+eq:status") "specialized active_sig")
+
+;; Verify post-convergence rows_scanned dropped dramatically (< 1/3 of initial)
+(define sc2 (hash-ref (db-stats db) "rows_scanned"))
+(define res-conv (db-query db sample-p2))
+(define sc3 (hash-ref (db-stats db) "rows_scanned"))
+(define conv-scanned (- sc3 sc2))
+(check (equal? res-conv res-init) "converged result matches initial")
+(check (< (* conv-scanned 3) init-scanned) "converged scan < 1/3 of initial")
+
+;; Inject a BUGGY specialization function -> must be rejected by shadow check & rolled back!
+(define sp (db-specializer db))
+(define bad-ok (specializer-try-rebind! sp db "buggy" "(lambda (db pred sig-fn generic-fn fast-fn) (list))" sample-p2 db-query-generic db-query-indexed-fast "inject-bug"))
+(check (not bad-ok) "buggy specialization rejected")
+(check (>= (specializer-reject-count sp) 1) "reject count incremented")
+(check (equal? (db-query db sample-p2) res-init) "query still correct after rejected rebind")
+
+;; Verify decision log recorded actions
+(check (> (length (db-decision-log db)) 0) "decision log non-empty")
+
+(db-close db)
+(display "ok") (newline)

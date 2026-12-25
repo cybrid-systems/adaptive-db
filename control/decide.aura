@@ -1,0 +1,87 @@
+; control/decide.aura — adaptive index & specialization decision engine
+; (require "control/decide" all:)
+
+(export decider-new decider-step! decider-log decider-extract-plan)
+
+(require "storage/segment" all:)
+(require "storage/catalog" all:)
+(require "index/local" all:)
+(require "control/observe" all:)
+(require "control/specialize" all:)
+
+;; Extract list of (col . kind) index recommendations from a concrete predicate
+(define (decider-extract-plan pred)
+  (cond
+    ((not (pair? pred)) '())
+    ((eq? (car pred) 'eq)
+     (let ((col (car (cdr pred))))
+       (if (or (string=? col "status") (string=? col "tag"))
+           (list (cons col 'inverted))
+           (list (cons col 'hash)))))
+    ((or (eq? (car pred) 'range) (eq? (car pred) 'ge) (eq? (car pred) 'le))
+     (let ((col (car (cdr pred))))
+       (if (string=? col "ts")
+           '() ;; ts is already binary-searched when monotonic
+           (list (cons col 'ordered)))))
+    ((eq? (car pred) 'and)
+     (let loop ((ps (cdr pred)) (acc '()))
+       (if (null? ps)
+           acc
+           (loop (cdr ps) (append acc (decider-extract-plan (car ps)))))))
+    (else '())))
+
+;; Decider state vector:
+;;   0: min-scans-threshold (default 4)
+;;   1: decision-log (list of hashes, newest first)
+;;   2: requested-map (hash of "segId:col:kind" -> #t to avoid duplicate builds)
+(define (decider-new)
+  (vector 4 '() (make-hash)))
+
+(define (decider-log dec) (reverse (vector-ref dec 1)))
+
+(define (dec-log! dec action detail)
+  (define ev (make-hash))
+  (hash-set! ev "ts" (current-time))
+  (hash-set! ev "action" action)
+  (hash-set! ev "detail" detail)
+  (vector-set! dec 1 (cons ev (vector-ref dec 1))))
+
+(define (decider-step! dec obs sp db build-fn want-fn wait-fn generic-fn fast-fn)
+  (define top (observer-top-scan-pred obs (vector-ref dec 0)))
+  (when top
+    (let* ((sig (car top))
+           (scan-cnt (car (cdr top)))
+           (sample-pred (car (cdr (cdr (cdr top)))))
+           (plan (decider-extract-plan sample-pred))
+           (segs (catalog-segments (hash-ref db "catalog")))
+           (req-map (vector-ref dec 2))
+           (enqueued 0))
+      ;; Build recommended local indexes on hot segments (all current segments if small, or touched hot segments)
+      (when (and (not (null? plan)) (not (null? segs)))
+        (let ploop ((ps plan))
+          (when (not (null? ps))
+            (let ((col (car (car ps)))
+                  (kind (cdr (car ps))))
+              (want-fn db col kind)
+              (let sloop ((ss segs))
+                (when (not (null? ss))
+                  (let* ((seg (car ss))
+                         (sid (segment-id seg))
+                         (rkey (string-append (number->string sid) ":" (local-index-key col kind))))
+                    (when (and (not (hash-ref (segment-indexes seg) (local-index-key col kind) #f))
+                               (not (hash-ref req-map rkey #f)))
+                      (hash-set! req-map rkey #t)
+                      (build-fn db sid col kind)
+                      (set! enqueued (+ enqueued 1))
+                      (dec-log! dec "build" rkey)))
+                  (sloop (cdr ss)))))
+            (ploop (cdr ps)))))
+      ;; Quiesce background builder at main-fiber boundary before mutate:rebind
+      (when (and sample-pred (not (string=? (specializer-active-sig sp) sig)))
+        (wait-fn db)
+        (define body (build-specialized-body sig))
+        (define ok (specializer-try-rebind! sp db sig body sample-pred generic-fn fast-fn
+                                            (string-append "hot-sig:" sig ":scans=" (number->string scan-cnt))))
+        (dec-log! dec (if ok "rebind" "rebind-rejected") sig))))
+  (observer-reset-window! obs)
+  #t)
