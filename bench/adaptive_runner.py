@@ -63,16 +63,21 @@ class AdaptiveDBEngine(BaseSQLEngine):
 
     def _send(self, line: str) -> None:
         assert self.proc is not None and self.proc.stdin is not None
-        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.write(line.encode("ascii") + b"\n")
         self.proc.stdin.flush()
 
-    def _readline(self) -> str:
+    def _readline_bytes(self) -> bytes:
         assert self.proc is not None and self.proc.stdout is not None
         ln = self.proc.stdout.readline()
         if not ln:
-            err = self.proc.stderr.read() if self.proc.stderr else ""
+            err = self.proc.stderr.read() if self.proc.stderr else b""
+            if isinstance(err, bytes):
+                err = err.decode("utf-8", "replace")
             raise RuntimeError(f"adaptive_server exited unexpectedly: {err}")
-        return ln.rstrip("\r\n")
+        return ln.rstrip(b"\r\n")
+
+    def _readline(self) -> str:
+        return self._readline_bytes().decode("utf-8")
 
     def setup(self) -> None:
         env = os.environ.copy()
@@ -86,8 +91,7 @@ class AdaptiveDBEngine(BaseSQLEngine):
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            bufsize=-1,
             env=env,
         )
         self._send(f"OPEN\t{1 if self.adaptive else 0}\t{self.budget_ratio}\t{self.window_size}\t{self.db_path}")
@@ -146,21 +150,21 @@ class AdaptiveDBEngine(BaseSQLEngine):
         with self._lock:
             if template == "q1_pk":
                 self._send(f"Q1_PK\t{params[0]}")
-                hdr = self._readline().split("\t")
+                hdr = self._readline_bytes().split(b"\t")
                 n = int(hdr[1])
                 out = []
                 for _ in range(n):
-                    p = self._readline().split("\t")
-                    out.append((int(p[0]), int(p[1]), int(p[2]), int(p[3]), int(p[4]), p[5]))
+                    p = self._readline_bytes().split(b"\t")
+                    out.append((int(p[0]), int(p[1]), int(p[2]), int(p[3]), int(p[4]), p[5].decode("ascii")))
                 return out
             if template == "q1_tenant_ts":
                 self._send(f"Q1_TENANT_TS\t{params[0]}\t{params[1]}\t{params[2]}")
-                hdr = self._readline().split("\t")
+                hdr = self._readline_bytes().split(b"\t")
                 n = int(hdr[1])
                 out = []
                 for _ in range(n):
-                    p = self._readline().split("\t")
-                    out.append((int(p[0]), int(p[1]), int(p[2]), int(p[3]), int(p[4]), p[5]))
+                    p = self._readline_bytes().split(b"\t")
+                    out.append((int(p[0]), int(p[1]), int(p[2]), int(p[3]), int(p[4]), p[5].decode("ascii")))
                 return out
             if template == "q2_incident":
                 self._send(f"Q2_INCIDENT\t{params[0]}\t{params[1]}\t{params[2]}\t{params[3]}")
@@ -205,7 +209,7 @@ class AdaptiveDBEngine(BaseSQLEngine):
         payload = ";".join(f"{r[0]},{r[1]},{r[2]},{r[3]},{r[4]},{r[5]}" for r in rows)
         with self._lock:
             assert self.proc is not None and self.proc.stdin is not None
-            self.proc.stdin.write(f"INS\t0\t{payload}\n")
+            self.proc.stdin.write(f"INS\t0\t{payload}\n".encode("ascii"))
             self.proc.stdin.flush()
             resp = self._readline()
             if not resp.startswith("OK"):
@@ -218,7 +222,7 @@ class AdaptiveDBEngine(BaseSQLEngine):
         payload = ";".join(f"{r[0]},{r[1]},{r[2]},{r[3]},{r[4]},{r[5]}" for r in rows)
         with self._lock:
             assert self.proc is not None and self.proc.stdin is not None
-            self.proc.stdin.write(f"INS\t{shard}\t{payload}\n")
+            self.proc.stdin.write(f"INS\t{shard}\t{payload}\n".encode("ascii"))
             self.proc.stdin.flush()
             resp = self._readline()
             if not resp.startswith("OK"):

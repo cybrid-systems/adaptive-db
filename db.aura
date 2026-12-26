@@ -854,7 +854,11 @@
         (when (= trigger 2) (observer-mark-time-trigger! obs))
         (let ((dec (hash-ref db "_decider")))
           (decider-note-cold-max! dec max-us))
-        (db-tick-adaptive! db)))))
+        (db-tick-adaptive! db)
+        ;; Asynchronous background sort & learned CDF model fitting for active cracks
+        ;; (O(1) non-blocking enqueue on the decision path, zero query-thread stall).
+        (when (decider-has-active-cracks? (hash-ref db "_decider"))
+          (adb-cat-schedule-amount-sort! ncat))))))
 
 ;; v2-4: append a CSV batch from writer `shard` into that writer's staging shard,
 ;; then merge it into the shared delta (fine-grained per-writer buffering).

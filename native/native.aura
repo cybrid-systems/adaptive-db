@@ -30,7 +30,7 @@
         adb-cat-agg-status adb-cat-query-tag-status adb-cat-count-status-amt
         adb-cat-config! adb-cat-should-decide? adb-cat-take-cum-stat!
         adb-cat-take-win-top! adb-cat-last-win-cnt adb-cat-win-hot-sid
-        adb-cat-sample-arg adb-cat-sample-tag adb-cat-exec-line
+        adb-cat-sample-arg adb-cat-sample-tag adb-cat-exec-line adb-cat-exec-status adb-cat-exec-saved adb-cat-read-exec-status adb-cat-saved-line adb-cat-line-from-reader adb-cat-schedule-amount-sort!
         adb-cat-snap-tot adb-cat-snap-unidx adb-cat-snap-scan-us adb-cat-snap-wall-ms
         adb-cat-last-trigger adb-cat-take-max-query-us adb-cat-tpl-sample-arg adb-cat-tpl-sample-tag
         adb-cat-set-time-threshold! adb-delta-push-csv-shard! adb-delta-merge-shards! adb-delta-shard-rows adb-cat-insert-line)
@@ -131,6 +131,12 @@
 (define *f-cat-samp-arg* #f)
 (define *f-cat-samp-tag* #f)
 (define *f-cat-exec-line* #f)
+(define *f-cat-exec-status* #f)
+(define *f-cat-exec-saved* #f)
+(define *f-cat-read-exec-status* #f)
+(define *f-cat-saved-line* #f)
+(define *f-cat-line-from-reader* #f)
+(define *f-cat-schedule-amount-sort* #f)
 (define *f-cat-snap-tot* #f)
 (define *f-cat-snap-unidx* #f)
 (define *f-cat-snap-scan* #f)
@@ -250,6 +256,12 @@
                           (set! *f-cat-samp-arg* (c-func lib "adb_c_cat_sample_arg" "(Handle:adb-cat Int) -> Int"))
                           (set! *f-cat-samp-tag* (c-func lib "adb_c_cat_sample_tag" "(Handle:adb-cat) -> String"))
                           (set! *f-cat-exec-line* (c-func lib "adb_c_cat_exec_line" "(Handle:adb-cat String) -> String"))
+                          (set! *f-cat-exec-status* (c-func lib "adb_c_cat_exec_status" "(Handle:adb-cat String) -> Int"))
+                          (set! *f-cat-exec-saved* (c-func lib "adb_c_cat_exec_saved" "() -> String"))
+                          (set! *f-cat-read-exec-status* (c-func lib "adb_c_cat_read_exec_status" "(Handle:adb-cat) -> Int"))
+                          (set! *f-cat-saved-line* (c-func lib "adb_c_cat_saved_line" "() -> String"))
+                          (set! *f-cat-line-from-reader* (c-func lib "adb_c_cat_line_from_reader" "() -> Int"))
+                          (set! *f-cat-schedule-amount-sort* (c-func lib "adb_c_cat_schedule_amount_sort" "(Handle:adb-cat) -> Int"))
                           (set! *f-cat-snap-tot* (c-func lib "adb_c_cat_snap_tot" "(Handle:adb-cat Int) -> Int"))
                           (set! *f-cat-snap-unidx* (c-func lib "adb_c_cat_snap_unidx" "(Handle:adb-cat Int) -> Int"))
                           (set! *f-cat-snap-scan* (c-func lib "adb_c_cat_snap_scan_us" "(Handle:adb-cat) -> Int"))
@@ -552,6 +564,12 @@
 (define (adb-cat-sample-arg ch i) (*f-cat-samp-arg* ch i))
 (define (adb-cat-sample-tag ch) (*f-cat-samp-tag* ch))
 (define (adb-cat-exec-line ch line) (*f-cat-exec-line* ch line))
+(define (adb-cat-exec-status ch line) (*f-cat-exec-status* ch line))
+(define (adb-cat-exec-saved) (if *f-cat-exec-saved* (*f-cat-exec-saved*) ""))
+(define (adb-cat-read-exec-status ch) (*f-cat-read-exec-status* ch))
+(define (adb-cat-saved-line) (if *f-cat-saved-line* (*f-cat-saved-line*) ""))
+(define (adb-cat-line-from-reader) (if *f-cat-line-from-reader* (*f-cat-line-from-reader*) 0))
+(define (adb-cat-schedule-amount-sort! ch) (if *f-cat-schedule-amount-sort* (*f-cat-schedule-amount-sort* ch) 0))
 
 ;; --- v2-4 wrappers ---
 (define (adb-cat-snap-tot ch t) (*f-cat-snap-tot* ch t))

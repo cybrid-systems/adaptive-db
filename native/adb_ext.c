@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /* native/adb_ext.c — C11 Native Data Plane for adaptive-db (aura_ext ABI 1)
  *
  * Compact columnar immutable Segment (36 bytes/row: int64 id/ts/amount +
@@ -13,6 +14,10 @@
 #include <string.h>
 #include <time.h>
 #include <pthread.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <sched.h>
 
 #include "aura_ext.h"
 
@@ -2111,6 +2116,10 @@ typedef struct adb_crack_bound {
     uint32_t pos;
 } adb_crack_bound;
 
+#define ADB_CDF_KNOTS  64
+#define ADB_ST_BLOCK   256
+#define ADB_ST_CLASSES 8
+
 typedef struct adb_crack_index {
     uint32_t         magic;
     int              col;
@@ -2123,6 +2132,29 @@ typedef struct adb_crack_index {
     /* status of perm[j] (0..255, 255 = other), kept in perm order so a cracked
      * amount range can be filtered by status with a sequential scan. */
     uint8_t*         st_by_perm;
+    int              sorted;
+    /* Learned piecewise-linear CDF model (RadixSpline/PGM-style bounded-error
+     * position predictor) + coarse 256-row block status prefix-sum summary. */
+    int              cdf_ready;
+    int64_t          cdf_min;
+    int64_t          cdf_max;
+    uint32_t         cdf_pos[ADB_CDF_KNOTS + 1];
+    uint32_t         cdf_max_err;
+    uint16_t*        st_prefix;
+    uint32_t         st_nblocks;
+    /* Background sort & model-fit publishes replacement arrays atomically. */
+    uint32_t*        pending_perm;
+    uint8_t*         pending_st;
+    uint16_t*        pending_st_prefix;
+    uint32_t         pending_st_nblocks;
+    int              pending_cdf_ready;
+    int64_t          pending_cdf_min;
+    int64_t          pending_cdf_max;
+    uint32_t         pending_cdf_pos[ADB_CDF_KNOTS + 1];
+    uint32_t         pending_cdf_max_err;
+    int              sort_state; /* 0 idle, 1 queued/running, 2 ready, 3 published */
+    const void*      sort_seg;
+    struct adb_crack_index* sort_next;
 } adb_crack_index;
 
 typedef struct adb_ord_index {
@@ -2464,16 +2496,277 @@ static int cmp_u32(const void* a, const void* b) {
     return (x > y) - (x < y);
 }
 
+static inline size_t crack_calc_bytes(const adb_crack_index* c) {
+    size_t b = sizeof(adb_crack_index) + (size_t)c->nrows * sizeof(uint32_t) +
+               (size_t)c->bcap * sizeof(adb_crack_bound);
+    if (c->st_by_perm) b += (size_t)c->nrows;
+    if (c->st_prefix) b += (size_t)(c->st_nblocks + 1) * ADB_ST_CLASSES * sizeof(uint16_t);
+    return b;
+}
+
 void adb_c_crack_free(void* p) {
     adb_crack_index* c = (adb_crack_index*)p;
     if (!c) return;
     if (c->magic == ADB_CRACK_MAGIC) {
+        while (__atomic_load_n(&c->sort_state, __ATOMIC_ACQUIRE) == 1) {
+            sched_yield();
+        }
         free(c->perm);
+        free(c->pending_perm);
         free(c->bounds);
         free(c->st_by_perm);
+        free(c->pending_st);
+        free(c->st_prefix);
+        free(c->pending_st_prefix);
         c->magic = 0;
     }
     free(c);
+}
+
+static pthread_mutex_t g_sort_mu = PTHREAD_MUTEX_INITIALIZER;
+static adb_crack_index* g_sort_head = NULL;
+static adb_crack_index* g_sort_tail = NULL;
+static pthread_cond_t g_sort_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t g_sort_worker;
+static int g_sort_worker_started = 0;
+static int g_sort_stop = 0;
+
+/* Monotonic piecewise-linear CDF predictor (exact same arithmetic in fit & query). */
+static inline uint32_t crack_cdf_predict(int64_t val, int64_t mn, int64_t mx,
+                                         const uint32_t* cdf_pos, uint32_t n) {
+    if (val <= mn) return 0;
+    if (val >= mx) return n;
+    uint64_t span = (uint64_t)(mx - mn);
+    uint64_t rel = (uint64_t)(val - mn);
+    uint64_t scaled = rel * ADB_CDF_KNOTS;
+    uint32_t k = (uint32_t)(scaled / span);
+    if (k >= ADB_CDF_KNOTS) k = ADB_CDF_KNOTS - 1;
+    uint64_t rem = scaled - (uint64_t)k * span;
+    uint32_t p0 = cdf_pos[k];
+    uint32_t p1 = cdf_pos[k + 1];
+    return p0 + (uint32_t)(((uint64_t)(p1 - p0) * rem) / span);
+}
+
+static void crack_fit_cdf_and_prefix(const adb_segment* seg, const uint32_t* perm,
+                                     uint32_t n, uint8_t* st_out,
+                                     int* out_cdf_ready, int64_t* out_mn, int64_t* out_mx,
+                                     uint32_t* out_cdf_pos, uint32_t* out_max_err,
+                                     uint16_t** out_st_prefix, uint32_t* out_st_nblocks) {
+    *out_cdf_ready = 0;
+    *out_st_prefix = NULL;
+    *out_st_nblocks = 0;
+    if (!seg || !seg->amounts || n < 2) return;
+    const int64_t* amts = seg->amounts;
+
+    /* 1. Populate st_by_perm and coarse 256-row block status prefix sums. */
+    if (st_out && seg->statuses) {
+        uint32_t nb = (n <= 65535) ? ((n + ADB_ST_BLOCK - 1) / ADB_ST_BLOCK) : 0;
+        uint16_t* pfx = nb ? (uint16_t*)calloc((size_t)(nb + 1) * ADB_ST_CLASSES, sizeof(uint16_t)) : NULL;
+        uint16_t acc[ADB_ST_CLASSES] = {0};
+        for (uint32_t i = 0; i < n; i++) {
+            int32_t st = seg->statuses[perm[i]];
+            st_out[i] = (st >= 0 && st < 255) ? (uint8_t)st : 255;
+            if (pfx) {
+                if (st >= 0 && st < ADB_ST_CLASSES) acc[st]++;
+                if (((i + 1) & (ADB_ST_BLOCK - 1)) == 0 || i + 1 == n) {
+                    uint32_t b = (i + ADB_ST_BLOCK) / ADB_ST_BLOCK;
+                    memcpy(pfx + (size_t)b * ADB_ST_CLASSES, acc, sizeof(acc));
+                }
+            }
+        }
+        if (pfx) {
+            *out_st_prefix = pfx;
+            *out_st_nblocks = nb;
+        }
+    }
+
+    /* 2. Fit 64-knot piecewise-linear CDF model and exact max prediction error. */
+    int64_t mn = amts[perm[0]];
+    int64_t mx = amts[perm[n - 1]];
+    if (mx > mn) {
+        uint64_t span = (uint64_t)(mx - mn);
+        out_cdf_pos[0] = 0;
+        uint32_t pos = 0;
+        for (uint32_t k = 1; k < ADB_CDF_KNOTS; k++) {
+            int64_t kv = mn + (int64_t)(((uint64_t)k * span) / ADB_CDF_KNOTS);
+            while (pos < n && amts[perm[pos]] < kv) pos++;
+            out_cdf_pos[k] = pos;
+        }
+        out_cdf_pos[ADB_CDF_KNOTS] = n;
+        uint32_t merr = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t pred = crack_cdf_predict(amts[perm[i]], mn, mx, out_cdf_pos, n);
+            uint32_t err = (i >= pred) ? (i - pred) : (pred - i);
+            if (err > merr) merr = err;
+        }
+        *out_mn = mn;
+        *out_mx = mx;
+        *out_max_err = merr;
+        *out_cdf_ready = 1;
+    }
+}
+
+static int crack_sort_amount_to_buf(const adb_segment* seg, uint32_t n, uint32_t* perm_out) {
+    if (!seg || !seg->amounts || n < 2) return 0;
+    const int64_t* amts = seg->amounts;
+    int64_t mn = amts[0], mx = amts[0];
+    for (uint32_t i = 1; i < n; i++) {
+        if (amts[i] < mn) mn = amts[i];
+        if (amts[i] > mx) mx = amts[i];
+    }
+    uint64_t range = (uint64_t)(mx - mn);
+    if (range <= 1000000ULL) {
+        uint32_t span = (uint32_t)range + 1;
+        uint32_t* count = (uint32_t*)calloc(span, sizeof(uint32_t));
+        if (!count) return 0;
+        for (uint32_t i = 0; i < n; i++) count[(uint32_t)(amts[i] - mn)]++;
+        uint32_t sum = 0;
+        for (uint32_t b = 0; b < span; b++) {
+            uint32_t c0 = count[b];
+            count[b] = sum;
+            sum += c0;
+        }
+        for (uint32_t i = 0; i < n; i++) perm_out[count[(uint32_t)(amts[i] - mn)]++] = i;
+        free(count);
+        return 1;
+    }
+    /* Fallback: 4-pass 16-bit radix sort for arbitrary int64 ranges */
+    uint32_t* tmp = (uint32_t*)malloc((size_t)n * sizeof(uint32_t));
+    if (!tmp) return 0;
+    for (uint32_t i = 0; i < n; i++) perm_out[i] = i;
+    uint32_t* src = perm_out;
+    uint32_t* dst = tmp;
+    for (int pass = 0; pass < 4; pass++) {
+        uint32_t* count = (uint32_t*)calloc(65536, sizeof(uint32_t));
+        if (!count) { free(tmp); return 0; }
+        int shift = pass * 16;
+        for (uint32_t i = 0; i < n; i++) {
+            uint64_t key = ((uint64_t)amts[src[i]]) ^ 0x8000000000000000ULL;
+            count[(key >> shift) & 65535]++;
+        }
+        uint32_t sum = 0;
+        for (uint32_t b = 0; b < 65536; b++) {
+            uint32_t c0 = count[b];
+            count[b] = sum;
+            sum += c0;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            uint64_t key = ((uint64_t)amts[src[i]]) ^ 0x8000000000000000ULL;
+            dst[count[(key >> shift) & 65535]++] = src[i];
+        }
+        free(count);
+        uint32_t* sw = src; src = dst; dst = sw;
+    }
+    if (src != perm_out) memcpy(perm_out, src, (size_t)n * sizeof(uint32_t));
+    free(tmp);
+    return 1;
+}
+
+static void* crack_sort_worker_main(void* arg) {
+    (void)arg;
+    /* Keep sorting & CDF fitting off the query thread's CPU share. */
+    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
+    for (;;) {
+        pthread_mutex_lock(&g_sort_mu);
+        while (!g_sort_head && !g_sort_stop) pthread_cond_wait(&g_sort_cv, &g_sort_mu);
+        if (g_sort_stop && !g_sort_head) {
+            pthread_mutex_unlock(&g_sort_mu);
+            break;
+        }
+        adb_crack_index* c = g_sort_head;
+        g_sort_head = c->sort_next;
+        if (!g_sort_head) g_sort_tail = NULL;
+        c->sort_next = NULL;
+        pthread_mutex_unlock(&g_sort_mu);
+
+        const adb_segment* seg = (const adb_segment*)c->sort_seg;
+        uint32_t n = c->nrows;
+        uint32_t* perm = (uint32_t*)malloc((size_t)(n ? n : 1) * sizeof(uint32_t));
+        uint8_t* st = NULL;
+        if (c->st_by_perm) st = (uint8_t*)malloc(n ? n : 1);
+        if (perm && (!c->st_by_perm || st) && crack_sort_amount_to_buf(seg, n, perm)) {
+            uint16_t* pfx = NULL;
+            uint32_t nb = 0;
+            crack_fit_cdf_and_prefix(seg, perm, n, st,
+                                     &c->pending_cdf_ready, &c->pending_cdf_min, &c->pending_cdf_max,
+                                     c->pending_cdf_pos, &c->pending_cdf_max_err,
+                                     &pfx, &nb);
+            c->pending_perm = perm;
+            c->pending_st = st;
+            c->pending_st_prefix = pfx;
+            c->pending_st_nblocks = nb;
+            __atomic_store_n(&c->sort_state, 2, __ATOMIC_RELEASE);
+        } else {
+            free(perm);
+            free(st);
+            __atomic_store_n(&c->sort_state, 0, __ATOMIC_RELEASE);
+        }
+    }
+    return NULL;
+}
+
+static void crack_enqueue_sort(adb_crack_index* c, const adb_segment* seg) {
+    if (!c || !seg || c->nrows < 2) return;
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&c->sort_state, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    c->sort_seg = seg;
+    pthread_mutex_lock(&g_sort_mu);
+    if (!g_sort_worker_started) {
+        g_sort_stop = 0;
+        if (pthread_create(&g_sort_worker, NULL, crack_sort_worker_main, NULL) == 0) {
+            g_sort_worker_started = 1;
+        }
+    }
+    if (!g_sort_worker_started) {
+        pthread_mutex_unlock(&g_sort_mu);
+        __atomic_store_n(&c->sort_state, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    c->sort_next = NULL;
+    if (g_sort_tail) g_sort_tail->sort_next = c;
+    else g_sort_head = c;
+    g_sort_tail = c;
+    pthread_cond_signal(&g_sort_cv);
+    pthread_mutex_unlock(&g_sort_mu);
+}
+
+static void crack_try_publish_sort(adb_crack_index* c) {
+    if (!c || __atomic_load_n(&c->sort_state, __ATOMIC_ACQUIRE) != 2) return;
+    if (c->pending_perm) {
+        uint32_t* old = c->perm;
+        c->perm = c->pending_perm;
+        c->pending_perm = NULL;
+        free(old);
+    }
+    if (c->pending_st) {
+        uint8_t* olds = c->st_by_perm;
+        c->st_by_perm = c->pending_st;
+        c->pending_st = NULL;
+        free(olds);
+    }
+    if (c->pending_st_prefix) {
+        uint16_t* oldp = c->st_prefix;
+        c->st_prefix = c->pending_st_prefix;
+        c->st_nblocks = c->pending_st_nblocks;
+        c->pending_st_prefix = NULL;
+        c->pending_st_nblocks = 0;
+        free(oldp);
+    }
+    if (c->pending_cdf_ready) {
+        c->cdf_min = c->pending_cdf_min;
+        c->cdf_max = c->pending_cdf_max;
+        memcpy(c->cdf_pos, c->pending_cdf_pos, sizeof(c->cdf_pos));
+        c->cdf_max_err = c->pending_cdf_max_err;
+        c->cdf_ready = 1;
+        c->pending_cdf_ready = 0;
+    }
+    c->sorted = 1;
+    c->nbounds = 0;
+    c->bytes_used = crack_calc_bytes(c);
+    __atomic_store_n(&c->sort_state, 3, __ATOMIC_RELEASE);
 }
 
 void* adb_c_crack_new(void* sp, int64_t col_in) {
@@ -2504,6 +2797,21 @@ void* adb_c_crack_new(void* sp, int64_t col_in) {
             c->bytes_used += (size_t)n;
         }
     }
+    c->sorted = 0;
+    c->cdf_ready = 0;
+    c->cdf_min = 0;
+    c->cdf_max = 0;
+    c->cdf_max_err = 0;
+    c->st_prefix = NULL;
+    c->st_nblocks = 0;
+    c->pending_perm = NULL;
+    c->pending_st = NULL;
+    c->pending_st_prefix = NULL;
+    c->pending_st_nblocks = 0;
+    c->pending_cdf_ready = 0;
+    c->sort_state = 0;
+    c->sort_seg = NULL;
+    c->sort_next = NULL;
     return c;
 }
 
@@ -2519,6 +2827,7 @@ int64_t adb_c_crack_bounds_count(void* p) {
 
 static uint32_t crack_ensure_bound(adb_crack_index* c, const adb_segment* seg,
                                    int64_t pivot, uint32_t* out_scanned) {
+    crack_try_publish_sort(c);
     /* Binary search existing bounds */
     uint32_t l = 0, r = c->nbounds;
     while (l < r) {
@@ -2532,6 +2841,48 @@ static uint32_t crack_ensure_bound(adb_crack_index* c, const adb_segment* seg,
     }
     uint32_t lo_p = (l == 0) ? 0 : c->bounds[l - 1].pos;
     uint32_t hi_p = (l < c->nbounds) ? c->bounds[l].pos : c->nrows;
+    if (c->sorted && c->col == COL_AMOUNT) {
+        const int64_t* amts = seg->amounts;
+        uint32_t a = lo_p, b = hi_p;
+        if (c->cdf_ready) {
+            if (pivot <= c->cdf_min) {
+                a = 0; b = 0;
+            } else if (pivot > c->cdf_max) {
+                a = c->nrows; b = c->nrows;
+            } else {
+                uint32_t pred = crack_cdf_predict(pivot, c->cdf_min, c->cdf_max, c->cdf_pos, c->nrows);
+                uint32_t err = c->cdf_max_err;
+                uint32_t ml = (pred > err) ? (pred - err) : 0;
+                uint32_t mr = (pred + err + 1 < c->nrows) ? (pred + err + 1) : c->nrows;
+                if (ml > a) a = ml;
+                if (mr < b) b = mr;
+            }
+        }
+        while (a < b) {
+            uint32_t m = a + ((b - a) >> 1);
+            if (amts[c->perm[m]] < pivot) a = m + 1;
+            else b = m;
+        }
+        *out_scanned = 0;
+        if (c->nbounds >= c->bcap) {
+            uint32_t ncap = c->bcap * 2;
+            adb_crack_bound* nb = (adb_crack_bound*)realloc(c->bounds, ncap * sizeof(adb_crack_bound));
+            if (nb) {
+                c->bounds = nb;
+                c->bcap = ncap;
+                c->bytes_used = crack_calc_bytes(c);
+            }
+        }
+        if (c->nbounds < c->bcap) {
+            if (l < c->nbounds) {
+                memmove(c->bounds + l + 1, c->bounds + l, (c->nbounds - l) * sizeof(adb_crack_bound));
+            }
+            c->bounds[l].val = pivot;
+            c->bounds[l].pos = a;
+            c->nbounds++;
+        }
+        return a;
+    }
     *out_scanned = hi_p - lo_p;
 
     /* In-place partition perm[lo_p .. hi_p) around pivot: < pivot on left, >= pivot on right */
@@ -3193,26 +3544,50 @@ static void cat_buf_reset(void) {
     if (cat_buf_reserve(64) == 0) g_cat_buf[0] = '\0';
 }
 
+static char* cat_put_u64(char* p, uint64_t v) {
+    char tmp[24];
+    int n = 0;
+    do {
+        tmp[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    } while (v);
+    while (n) *p++ = tmp[--n];
+    return p;
+}
+
+static char* cat_put_i64(char* p, int64_t v) {
+    if (v < 0) {
+        *p++ = '-';
+        return cat_put_u64(p, (uint64_t)(-(v + 1)) + 1);
+    }
+    return cat_put_u64(p, (uint64_t)v);
+}
+
 static void cat_buf_append_res(adb_segment* seg, int64_t mode) {
     for (uint32_t k = 0; k < g_scan_res.count; k++) {
         uint32_t ri = g_scan_res.idxs[k];
         if (cat_buf_reserve(g_cat_pos + 160) != 0) return;
-        int n = 0;
+        char* p = g_cat_buf + g_cat_pos;
         if (mode == 0) {
             int32_t tc = seg->tag_codes[ri];
-            n = snprintf(g_cat_buf + g_cat_pos, g_cat_cap - g_cat_pos, "%lld\t%lld\t%d\t%d\t%lld\t%s\n",
-                         (long long)seg->ids[ri], (long long)seg->tss[ri],
-                         seg->tenants[ri], seg->statuses[ri],
-                         (long long)seg->amounts[ri], seg->tag_dict[tc]);
+            const char* tag = seg->tag_dict[tc] ? seg->tag_dict[tc] : "";
+            p = cat_put_i64(p, seg->ids[ri]); *p++ = '\t';
+            p = cat_put_i64(p, seg->tss[ri]); *p++ = '\t';
+            p = cat_put_i64(p, seg->tenants[ri]); *p++ = '\t';
+            p = cat_put_i64(p, seg->statuses[ri]); *p++ = '\t';
+            p = cat_put_i64(p, seg->amounts[ri]); *p++ = '\t';
+            size_t tl = strlen(tag);
+            memcpy(p, tag, tl);
+            p += tl;
+            *p++ = '\n';
         } else if (mode == 1) {
-            n = snprintf(g_cat_buf + g_cat_pos, g_cat_cap - g_cat_pos, "%lld\t%lld\t%lld\n",
-                         (long long)seg->ids[ri], (long long)seg->tss[ri],
-                         (long long)seg->amounts[ri]);
+            p = cat_put_i64(p, seg->ids[ri]); *p++ = '\t';
+            p = cat_put_i64(p, seg->tss[ri]); *p++ = '\t';
+            p = cat_put_i64(p, seg->amounts[ri]); *p++ = '\n';
         } else {
-            n = snprintf(g_cat_buf + g_cat_pos, g_cat_cap - g_cat_pos, "%lld\n",
-                         (long long)seg->ids[ri]);
+            p = cat_put_i64(p, seg->ids[ri]); *p++ = '\n';
         }
-        if (n > 0) g_cat_pos += (size_t)n;
+        g_cat_pos = (size_t)(p - g_cat_buf);
     }
     if (g_cat_buf) g_cat_buf[g_cat_pos] = '\0';
 }
@@ -3560,7 +3935,23 @@ int64_t adb_c_cat_count_status_amt(void* cp, int64_t status, int64_t lo, int64_t
             uint32_t p1 = crack_ensure_bound(ck, seg, lo, &sc1);
             uint32_t p2 = crack_ensure_bound(ck, seg, hi + 1, &sc2);
             int64_t cnt = 0;
-            if (ck->st_by_perm && status >= 0 && status < 255) {
+            if (ck->sorted && ck->st_prefix && ck->st_by_perm &&
+                status >= 0 && status < ADB_ST_CLASSES && p2 > p1) {
+                const uint8_t* sp = ck->st_by_perm;
+                const uint8_t want = (uint8_t)status;
+                uint32_t b1 = (p1 + ADB_ST_BLOCK - 1) / ADB_ST_BLOCK;
+                uint32_t b2 = p2 / ADB_ST_BLOCK;
+                if (b2 > b1) {
+                    uint32_t head_end = b1 * ADB_ST_BLOCK;
+                    uint32_t tail_start = b2 * ADB_ST_BLOCK;
+                    for (uint32_t j = p1; j < head_end; j++) cnt += (sp[j] == want);
+                    cnt += (int64_t)ck->st_prefix[(size_t)b2 * ADB_ST_CLASSES + (size_t)status] -
+                           (int64_t)ck->st_prefix[(size_t)b1 * ADB_ST_CLASSES + (size_t)status];
+                    for (uint32_t j = tail_start; j < p2; j++) cnt += (sp[j] == want);
+                } else {
+                    for (uint32_t j = p1; j < p2; j++) cnt += (sp[j] == want);
+                }
+            } else if (ck->st_by_perm && status >= 0 && status < 255) {
                 const uint8_t* sp = ck->st_by_perm;
                 const uint8_t want = (uint8_t)status;
                 for (uint32_t j = p1; j < p2; j++) {
@@ -4017,4 +4408,107 @@ const char* adb_c_cat_insert_line(void* cp, const char* line) {
     snprintf(resp, sizeof(resp), "OK\t%lld\t%u\n",
              (long long)added, c->delta ? c->delta->nrows : 0);
     return resp;
+}
+
+/* 0 = not handled, 1 = response already written, 2 = delta needs Aura freeze,
+ * 3 = insert handled; Aura displays the saved response so insert timing stays unchanged. */
+static const char* g_exec_saved = "";
+
+int64_t adb_c_cat_exec_status(void* cp, const char* line) {
+    const char* r = adb_c_cat_exec_line(cp, line);
+    if (!r || r[0] == '\0') return 0;
+    if (r[0] == 'F' && strncmp(r, "FREEZE", 6) == 0) return 2;
+    int64_t decide = adb_c_cat_should_decide(cp) ? 4 : 0;
+    if (line && strncmp(line, "INS	", 4) == 0) {
+        g_exec_saved = r;
+        return 3 + decide;
+    }
+    fputs(r, stdout);
+    fflush(stdout);
+    return 1 + decide;
+}
+
+const char* adb_c_cat_exec_saved(void) {
+    return g_exec_saved ? g_exec_saved : "";
+}
+
+static int64_t g_line_from_reader = 0;
+static char* g_line_buf = NULL;
+static size_t g_line_cap = 0;
+static char* g_line_saved = NULL;
+
+static int read_stdin_line(void) {
+    size_t len = 0;
+    if (g_line_cap < 4096) {
+        char* nb = (char*)realloc(g_line_buf, 8192);
+        if (!nb) return -1;
+        g_line_buf = nb;
+        g_line_cap = 8192;
+    }
+    g_line_buf[0] = '\0';
+    for (;;) {
+        if (!fgets(g_line_buf + len, (int)(g_line_cap - len), stdin)) {
+            if (len == 0) return -1;
+            break;
+        }
+        len += strlen(g_line_buf + len);
+        if (len > 0 && g_line_buf[len - 1] == '\n') {
+            len--;
+            break;
+        }
+        if (len + 1 >= g_line_cap) {
+            size_t ncap = g_line_cap * 2;
+            char* nb = (char*)realloc(g_line_buf, ncap);
+            if (!nb) return -1;
+            g_line_buf = nb;
+            g_line_cap = ncap;
+        } else {
+            break;
+        }
+    }
+    if (len > 0 && g_line_buf[len - 1] == '\r') len--;
+    g_line_buf[len] = '\0';
+    g_line_saved = g_line_buf;
+    return (int)len;
+}
+
+
+int64_t adb_c_cat_schedule_amount_sort(void* cp) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC) return 0;
+    int64_t n = 0;
+    for (uint32_t i = 0; i < c->len; i++) {
+        adb_crack_index* ck = c->entries[i].crack[COL_AMOUNT];
+        if (!ck || ck->sorted) continue;
+        int st = __atomic_load_n(&ck->sort_state, __ATOMIC_ACQUIRE);
+        if (st == 2) {
+            crack_try_publish_sort(ck);
+        } else if (st == 0) {
+            crack_enqueue_sort(ck, c->entries[i].seg);
+            n++;
+        }
+    }
+    return n;
+}
+
+int64_t adb_c_cat_read_exec_status(void* cp) {
+    g_line_from_reader = 1;
+    /* Standard C11 1-byte pushback: leave INS/INSERT lines on Aura read-line
+     * so concurrent write pacing stays comparable to baseline. */
+    int c0 = fgetc(stdin);
+    if (c0 == EOF) return -1;
+    ungetc(c0, stdin);
+    if (c0 == 'I') return 9;
+    int n = read_stdin_line();
+    if (n < 0) return -1;
+    if (n == 0) return 8;
+    return adb_c_cat_exec_status(cp, g_line_buf);
+}
+
+const char* adb_c_cat_saved_line(void) {
+    return g_line_saved ? g_line_saved : "";
+}
+
+int64_t adb_c_cat_line_from_reader(void) {
+    return g_line_from_reader;
 }

@@ -5,7 +5,8 @@
         decider-set-budget-ratio! decider-budget-ratio
         decider-pin! decider-enforce-budget!
         decider-churn-counts
-        decider-convergence-log decider-note-phase! decider-note-cold-max!)
+        decider-convergence-log decider-note-phase! decider-note-cold-max!
+        decider-has-active-cracks?)
 
 (require "storage/segment" all:)
 (require "storage/catalog" all:)
@@ -38,7 +39,7 @@
 (define (estimate-index-bytes seg kind)
   (define n (segment-nrows seg))
   (cond
-    ((eq? kind 'crack) (* n 4))
+    ((eq? kind 'crack) (+ (* n 5) 2048))
     ((eq? kind 'inverted) (+ (* n 4) 512))
     ((eq? kind 'ordered) (* n 8))
     (else (+ (* n 4) 3200))))
@@ -81,9 +82,47 @@
 ;;  17: window-query-count accumulator for convergence window length
 ;;  18: last decision timestamp ms
 ;;  19: sample predicate of the committed signature (to keep promoting its indexes)
+;; ML + System co-design state slots:
+;;  20: sig-ewma (hash sig -> float EWMA arrival share)
+;;  21: ck-gain-ewma (hash "col:kind" -> float online learned latency saving in us/query)
+;;  22: ck-trials (hash "col:kind" -> int observation count for UCB exploration)
+;;  23: trans-map (hash "from->to" -> int first-order Markov phase-transition counts)
+;;  24: active-crack-cols (hash col -> #t learned high-utility crack columns)
 (define (decider-new)
   (vector 4 '() 0 0.20 (make-hash) (make-hash) (make-hash) (make-hash) (make-hash) 2 3
-          "" "" 0 0 0 '() 0 0 #f))
+          "" "" 0 0 0 '() 0 0 #f
+          (make-hash) (make-hash) (make-hash) (make-hash) (make-hash)))
+
+(define (decider-has-active-cracks? dec)
+  (pair? (hash-keys (vector-ref dec 24))))
+
+(define (ml-update-ewma! m key val alpha)
+  (define prev (hash-ref m key #f))
+  (hash-set! m key (if prev (+ (* alpha val) (* (- 1.0 alpha) prev)) val)))
+
+(define (ml-note-transition! dec from-sig to-sig)
+  (when (and (> (string-length from-sig) 0)
+             (> (string-length to-sig) 0)
+             (not (string=? from-sig to-sig)))
+    (define k (string-append from-sig "->" to-sig))
+    (define tm (vector-ref dec 23))
+    (hash-set! tm k (+ (hash-ref tm k 0) 1))))
+
+(define (ml-update-plan-utility! dec plan scan-cnt scan-us)
+  (when (pair? plan)
+    (define per-q-us (/ (exact->inexact (max 0 scan-us)) (max 1 scan-cnt)))
+    (define gm (vector-ref dec 21))
+    (define tr (vector-ref dec 22))
+    (let loop ((ps plan))
+      (when (not (null? ps))
+        (define col (car (car ps)))
+        (define kind (cdr (car ps)))
+        (define ck (local-index-key col kind))
+        (ml-update-ewma! gm ck per-q-us 0.30)
+        (hash-set! tr ck (+ (hash-ref tr ck 0) 1))
+        (when (eq? kind 'crack)
+          (hash-set! (vector-ref dec 24) col #t))
+        (loop (cdr ps))))))
 
 (define (decider-convergence-log dec) (reverse (vector-ref dec 16)))
 
@@ -164,7 +203,11 @@
               (let* ((hits (vector-ref idx 6))
                      (bytes (max 1 (vector-ref idx 3)))
                      (lru (vector-ref idx 5))
-                     (score (/ (+ 1.0 hits) bytes)))
+                     (gain (hash-ref (vector-ref dec 21) ck 0.0))
+                     (trials (hash-ref (vector-ref dec 22) ck 0))
+                     (win (max 1 (vector-ref dec 2)))
+                     (ucb (* 0.25 (sqrt (/ (log (+ 2.0 win)) (+ 1.0 trials)))))
+                     (score (/ (+ 1.0 hits (* 0.02 gain) ucb) bytes)))
                 (when (or (< score best-score)
                           (and (= score best-score) (< lru best-lru)))
                   (set! best-score score)
@@ -319,6 +362,29 @@
   ;;    itself unindexed and wins two consecutive decisions may displace it.
   (define dom-share (if dom (observer-sig-share obs (car dom)) 0.0))
   (define committed-share (observer-sig-share obs committed))
+  ;; Online EWMA arrival-share & plan-utility update for dominant & challenger signatures
+  (when dom
+    (ml-update-ewma! (vector-ref dec 20) (car dom) dom-share 0.35)
+    (let* ((dsample (hash-ref (vector-ref obs 5) (car dom) #f))
+           (dplan (if (pair? dsample) (decider-extract-plan dsample) '()))
+           (dscan (hash-ref (vector-ref obs 4) (car dom) 0)))
+      (when (pair? dplan)
+        (ml-update-plan-utility! dec dplan dscan (observer-window-scan-us obs))
+        (let dloop ((ps dplan))
+          (when (not (null? ps))
+            (when (eq? (cdr (car ps)) 'crack)
+              (let* ((col (car (car ps)))
+                     (ck (local-index-key col 'crack)))
+                (hash-set! (vector-ref dec 7) ck #t)
+                (hash-set! (vector-ref dec 24) col #t)))
+            (dloop (cdr ps)))))))
+  (when (and raw-top (pair? raw-top))
+    (let* ((rsig (car raw-top))
+           (rscan (car (cdr raw-top)))
+           (rpred (car (cdr (cdr (cdr raw-top)))))
+           (rplan (if (pair? rpred) (decider-extract-plan rpred) '())))
+      (ml-update-ewma! (vector-ref dec 20) rsig (observer-sig-share obs rsig) 0.35)
+      (ml-update-plan-utility! dec rplan rscan (observer-window-scan-us obs))))
   (define (sig->top sg)
     (let ((sample (hash-ref (vector-ref obs 5) sg #f)))
       (if sample (list sg (hash-ref (vector-ref obs 4) sg 0) (hash-ref (vector-ref obs 3) sg 0) sample) #f)))
@@ -353,7 +419,7 @@
     (let* ((sig (car top))
            (scan-cnt (car (cdr top)))
            (sample-pred (car (cdr (cdr (cdr top)))))
-           (plan (decider-extract-plan sample-pred))
+           (plan (if (pair? sample-pred) (decider-extract-plan sample-pred) '()))
            (active-cols (map car plan))
            (active-cks (map (lambda (p) (local-index-key (car p) (cdr p))) plan))
            (cd-map (vector-ref dec 5))
@@ -467,6 +533,7 @@
           (vector-set! dec 15 0)
           (vector-set! dec 17 0))
         (when ok
+          (ml-note-transition! dec committed sig)
           (vector-set! dec 11 sig)
           (vector-set! dec 19 sample-pred)))))
   ;; Promotion continuation: once the committed signature is served, its queries are
@@ -481,12 +548,30 @@
              (pair? (vector-ref dec 19)))
     (decider-continue-promotion! dec db (vector-ref dec 19)
                                  build-fn))
-  ;; Amount cracks serve Phase 3 and the Phase 4 minority shape Q4_STATUS_AMT even
-  ;; after the committed signature moved on. Once an amount crack shadow trial has
-  ;; happened, keep completing amount cracks on segments that lack them (bounded,
-  ;; within the hard budget, never evicting to make room).
-  (when (hash-ref (vector-ref dec 7) "amount:crack" #f)
-    (decider-continue-promotion! dec db '(range "amount" 0 0) build-fn))
+  ;; Learned-utility crack shadow activation: if any challenger shape uses a crack
+  ;; column, mark its shadow trial active so continuation can finish cracking within
+  ;; budget even when rebind is held by hysteresis/min-rebind-interval.
+  (when (and raw-top (pair? raw-top))
+    (let* ((rpred (car (cdr (cdr (cdr raw-top)))))
+           (rplan (if (pair? rpred) (decider-extract-plan rpred) '())))
+      (let cloop ((ps rplan))
+        (when (not (null? ps))
+          (when (eq? (cdr (car ps)) 'crack)
+            (let* ((col (car (car ps)))
+                   (ck (local-index-key col 'crack)))
+              (hash-set! (vector-ref dec 7) ck #t)
+              (hash-set! (vector-ref dec 24) col #t)))
+          (cloop (cdr ps))))))
+
+  ;; Continue promoting learned active crack columns across segments lacking them
+  ;; (bounded per step, strictly within the 20% hard budget, never evicting).
+  (let kloop ((cols (hash-keys (vector-ref dec 24))))
+    (when (not (null? cols))
+      (let* ((col (car cols))
+             (ck (local-index-key col 'crack)))
+        (when (hash-ref (vector-ref dec 7) ck #f)
+          (decider-continue-promotion! dec db (list 'range col 0 0) build-fn)))
+      (kloop (cdr cols))))
   (vector-set! dec 18 (current-time-ms))
   (observer-reset-window! obs)
   #t)
