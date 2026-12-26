@@ -28,10 +28,10 @@ jobs:
           aura run
       - name: Run native data plane tests
         run: |
-          aura --quiet --preset dev --grant ffi tests/v2_2_native_data_plane_test.aura
-          aura --quiet --preset dev --grant ffi tests/storage_smoke_test.aura
-          aura --quiet --preset dev --grant ffi tests/v2_1_pushdown_intersect_test.aura
-          aura --quiet --preset dev --grant ffi tests/w1_1_local_index_test.aura
-          aura --quiet --preset dev --grant ffi tests/w1_2_adaptive_rebind_test.aura
-          aura --quiet --preset dev --grant ffi tests/w2_1_cracking_budget_gc_test.aura
-          aura --quiet --preset dev --grant ffi tests/v2_3_native_index_crack_test.aura
+          aura run tests/v2_2_native_data_plane_test.aura --quiet --preset dev --grant ffi
+          aura run tests/storage_smoke_test.aura --quiet --preset dev --grant ffi
+          aura run tests/v2_1_pushdown_intersect_test.aura --quiet --preset dev --grant ffi
+          aura run tests/w1_1_local_index_test.aura --quiet --preset dev --grant ffi
+          aura run tests/w1_2_adaptive_rebind_test.aura --quiet --preset dev --grant ffi
+          aura run tests/w2_1_cracking_budget_gc_test.aura --quiet --preset dev --grant ffi
+          aura run tests/v2_3_native_index_crack_test.aura --quiet --preset dev --grant ffi
