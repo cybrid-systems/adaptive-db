@@ -1,7 +1,7 @@
 ; control/observe.aura — low-overhead sliding-window workload observer
 ; (require "control/observe" all:)
 
-(export observer-new observer-record-query! observer-should-decide?
+(export observer-new observer-record-query! observer-record-batch! observer-should-decide?
         observer-reset-window! observer-pred-signature
         observer-top-scan-pred observer-hot-segments
         observer-total-queries observer-window-size observer-set-window-size!
@@ -79,6 +79,28 @@
     (vector-set! obs 8 (current-time-ms)))
   (vector-set! obs 1 (+ (vector-ref obs 1) 1))
   (vector-set! obs 2 (+ (vector-ref obs 2) 1))
+  #t)
+
+;; Record `total` queries of one signature at once (of which `unindexed` did not use
+;; an index). Equivalent to calling observer-record-query! once per query, but O(1):
+;; replaying a closed native window query-by-query cost ~3 ms per query in Aura and
+;; stalled the next request for hundreds of ms.
+(define (observer-record-batch! obs pred total unindexed hot-seg-id)
+  (when (> total 0)
+    (define sig (observer-pred-signature pred))
+    (define sc (vector-ref obs 3))
+    (hash-set! sc sig (+ (hash-ref sc sig 0) total))
+    (when (> unindexed 0)
+      (define ssc (vector-ref obs 4))
+      (hash-set! ssc sig (+ (hash-ref ssc sig 0) unindexed)))
+    (hash-set! (vector-ref obs 5) sig pred)
+    (when hot-seg-id
+      (define sh (vector-ref obs 6))
+      (hash-set! sh hot-seg-id (+ (hash-ref sh hot-seg-id 0) total)))
+    (when (= (vector-ref obs 1) 0)
+      (vector-set! obs 8 (current-time-ms)))
+    (vector-set! obs 1 (+ (vector-ref obs 1) total))
+    (vector-set! obs 2 (+ (vector-ref obs 2) total)))
   #t)
 
 ;; Dual threshold: query count >= N  OR  cumulative scan time >= T  OR  window wall time >= T.

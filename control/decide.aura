@@ -52,7 +52,12 @@
   (define benefit (* scan-cnt per-query-saving expected-horizon))
   (define build-cost (if (eq? kind 'crack) (* n 0.5) (* n 1.5)))
   (define mem-cost (* est-bytes 0.05))
-  (> benefit (+ build-cost mem-cost)))
+  ;; scan-cnt counts unindexed scans of the shape. A shape can be chosen as the
+  ;; dominant target with scan-cnt 0 when its queries are flagged indexed through a
+  ;; partial index (e.g. an amount crack left on one segment by an early shadow
+  ;; trial). Zero observed scans is missing evidence, not evidence of no benefit;
+  ;; treating it as a failure skipped every amount crack promotion.
+  (or (<= scan-cnt 0) (> benefit (+ build-cost mem-cost))))
 
 ;; Decider state vector:
 ;;   0: build-threshold (min scans in window to trigger shadow/build, default 4)
@@ -75,9 +80,10 @@
 ;;  16: convergence-log (list of hashes, newest first)
 ;;  17: window-query-count accumulator for convergence window length
 ;;  18: last decision timestamp ms
+;;  19: sample predicate of the committed signature (to keep promoting its indexes)
 (define (decider-new)
   (vector 4 '() 0 0.20 (make-hash) (make-hash) (make-hash) (make-hash) (make-hash) 2 3
-          "" "" 0 0 0 '() 0 0))
+          "" "" 0 0 0 '() 0 0 #f))
 
 (define (decider-convergence-log dec) (reverse (vector-ref dec 16)))
 
@@ -218,8 +224,13 @@
               (define col (vector-ref idx 1))
               (define kind (vector-ref idx 0))
               (define cwin (hash-ref created fkey 0))
+              ;; Amount cracks also serve the Phase 4 minority shape Q4_STATUS_AMT.
+              ;; Cold GC dropping them after the Phase 4 rebind sent Q4 back to full
+              ;; scans. Keep them here; the hard 20% budget is still enforced by
+              ;; decider-enforce-budget! when a new build needs the room.
               (when (and (>= (- win cwin) min-ttl)
-                         (not (member col active-cols)))
+                         (not (member col active-cols))
+                         (not (string=? col "amount")))
                 (builder-drop-index! seg col kind)
                 (hash-set! cd-map ck (+ win cd-wins))
                 (bump-churn! dec ck)
@@ -227,9 +238,56 @@
           (kloop (cdr ks))))
       (sloop (cdr ss)))))
 
+;; Promote the committed signature's indexes to segments that still lack them.
+;; Bounded to 8 builds per decision; stops at the hard budget instead of evicting.
+(define (decider-continue-promotion! dec db sample-pred build-fn)
+  (define plan (decider-extract-plan sample-pred))
+  (define segs (catalog-segments (hash-ref db "catalog")))
+  (define budget (inexact->exact (floor (* (vector-ref dec 3) (total-data-bytes db)))))
+  (define win (vector-ref dec 2))
+  (define created (vector-ref dec 6))
+  (define shadow-map (vector-ref dec 7))
+  (define cd-map (vector-ref dec 5))
+  (define builds-left 8)
+  (let ploop ((ps plan))
+    (when (and (pair? ps) (> builds-left 0))
+      (let* ((col (car (car ps)))
+             (kind (cdr (car ps)))
+             (ck (local-index-key col kind)))
+        (when (and (hash-ref shadow-map ck #f) (>= win (hash-ref cd-map ck 0)))
+          (let sloop ((ss (reverse segs)))
+            (when (and (pair? ss) (> builds-left 0))
+              (let* ((seg (car ss))
+                     (sid (segment-id seg))
+                     (fkey (string-append (number->string sid) ":" ck)))
+                (when (not (hash-ref (segment-indexes seg) ck #f))
+                  (define est (estimate-index-bytes seg kind))
+                  (if (<= (+ (total-index-bytes segs) est) budget)
+                      (begin
+                        (build-fn db sid col kind)
+                        (set! builds-left (- builds-left 1))
+                        (hash-set! created fkey win)
+                        (bump-churn! dec ck)
+                        (dec-log! dec "promote" fkey (total-index-bytes segs) budget))
+                      (set! builds-left 0))))
+              (sloop (cdr ss))))))
+      (ploop (cdr ps))))
+  #t)
+
 (define (decider-step! dec obs sp db build-fn want-fn wait-fn generic-fn fast-fn)
   (define win (+ (vector-ref dec 2) 1))
   (vector-set! dec 2 win)
+  ;; Decisions only reach Aura when some shape is unindexed (native resets fully
+  ;; served windows itself). A long idle gap since the previous decision therefore
+  ;; means the workload was served throughout; a drift clock started before that
+  ;; gap (e.g. a Phase 1 challenger blocked by min-rebind-interval) must not be
+  ;; charged to the next real drift.
+  (define now-ms (current-time-ms))
+  (define last-dec-ms (vector-ref dec 18))
+  (when (and (> last-dec-ms 0) (> (- now-ms last-dec-ms) 1500) (> (vector-ref dec 14) 0))
+    (vector-set! dec 14 0)
+    (vector-set! dec 15 0)
+    (vector-set! dec 17 0))
   (define segs (catalog-segments (hash-ref db "catalog")))
   (define budget (inexact->exact (floor (* (vector-ref dec 3) (total-data-bytes db)))))
   (define raw-top (observer-top-scan-pred obs (vector-ref dec 0)))
@@ -366,7 +424,12 @@
                                       (set! built-any #t)
                                       (dec-log! dec (if shadow-done? "promote" "shadow-trial")
                                                 fkey (+ (total-index-bytes segs) pending-bytes) budget))
-                                    (dec-log! dec "budget-skip" fkey (total-index-bytes segs) budget)))))
+                                    (begin
+                                      (dec-log! dec "budget-skip" fkey (total-index-bytes segs) budget)
+                                      ;; Budget is exhausted and nothing evictable remains: the other
+                                      ;; segments cannot fit either, so stop retrying (and re-logging)
+                                      ;; every remaining segment on every decision.
+                                      (set! builds-budget 0))))))
                         (sloop (cdr ss))))
                     (when (and (not shadow-done?) built-any)
                       (hash-set! shadow-map ck #t)))))
@@ -403,6 +466,27 @@
           (vector-set! dec 14 0)
           (vector-set! dec 15 0)
           (vector-set! dec 17 0))
-        (when ok (vector-set! dec 11 sig)))))
+        (when ok
+          (vector-set! dec 11 sig)
+          (vector-set! dec 19 sample-pred)))))
+  ;; Promotion continuation: once the committed signature is served, its queries are
+  ;; indexed, so it stops appearing as the hottest unindexed shape and `top` is #f.
+  ;; Promotion used to stop there, leaving older segments (and segments frozen later)
+  ;; without the committed signature's index; e.g. amount cracks covered only segments
+  ;; 31..66, so Phase 4 Q4_STATUS_AMT fully scanned ~47 segments. Keep promoting the
+  ;; committed signature's indexes (bounded per step, within the hard budget, never
+  ;; evicting anything to make room) until every segment has them.
+  (when (and (not top) (> (string-length committed) 0)
+             (vector-ref dec 19)
+             (pair? (vector-ref dec 19)))
+    (decider-continue-promotion! dec db (vector-ref dec 19)
+                                 build-fn))
+  ;; Amount cracks serve Phase 3 and the Phase 4 minority shape Q4_STATUS_AMT even
+  ;; after the committed signature moved on. Once an amount crack shadow trial has
+  ;; happened, keep completing amount cracks on segments that lack them (bounded,
+  ;; within the hard budget, never evicting to make room).
+  (when (hash-ref (vector-ref dec 7) "amount:crack" #f)
+    (decider-continue-promotion! dec db '(range "amount" 0 0) build-fn))
+  (vector-set! dec 18 (current-time-ms))
   (observer-reset-window! obs)
   #t)

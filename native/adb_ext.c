@@ -2011,6 +2011,16 @@ int64_t adb_c_seg_count_and2_eq_range(void* sp, int64_t c1, int64_t v1, const ch
         int32_t tv = (int32_t)v1;
         const int32_t* tens = seg->tenants;
         for (uint32_t i = i0; i < i1; i++) cnt += (tens[i] == tv);
+    } else if (c1 == COL_STATUS && c2 == COL_AMOUNT && seg->statuses && seg->amounts) {
+        /* Direct column arrays: avoids two switch-based column lookups per row on
+         * segments that have no amount crack (e.g. older segments in Phase 4). */
+        const int32_t* sts = seg->statuses;
+        const int64_t* amts = seg->amounts;
+        const int32_t sv = (int32_t)v1;
+        for (uint32_t i = i0; i < i1; i++) {
+            int64_t a = amts[i];
+            cnt += (a >= lo && a <= hi && sts[i] == sv);
+        }
     } else {
         for (uint32_t i = i0; i < i1; i++) {
             int64_t x2 = col_val_i64(seg, (int)c2, i);
@@ -2110,6 +2120,9 @@ typedef struct adb_crack_index {
     uint32_t         nbounds;
     uint32_t         bcap;
     size_t           bytes_used;
+    /* status of perm[j] (0..255, 255 = other), kept in perm order so a cracked
+     * amount range can be filtered by status with a sequential scan. */
+    uint8_t*         st_by_perm;
 } adb_crack_index;
 
 typedef struct adb_ord_index {
@@ -2457,6 +2470,7 @@ void adb_c_crack_free(void* p) {
     if (c->magic == ADB_CRACK_MAGIC) {
         free(c->perm);
         free(c->bounds);
+        free(c->st_by_perm);
         c->magic = 0;
     }
     free(c);
@@ -2480,6 +2494,16 @@ void* adb_c_crack_new(void* sp, int64_t col_in) {
     c->nbounds = 0;
     c->bytes_used = sizeof(adb_crack_index) + (size_t)n * sizeof(uint32_t) +
                     (size_t)c->bcap * sizeof(adb_crack_bound);
+    if (c->col == COL_AMOUNT && seg->statuses) {
+        c->st_by_perm = (uint8_t*)malloc(n > 0 ? n : 1);
+        if (c->st_by_perm) {
+            for (uint32_t i = 0; i < n; i++) {
+                int32_t st = seg->statuses[i];
+                c->st_by_perm[i] = (st >= 0 && st < 255) ? (uint8_t)st : 255;
+            }
+            c->bytes_used += (size_t)n;
+        }
+    }
     return c;
 }
 
@@ -2519,7 +2543,11 @@ static uint32_t crack_ensure_bound(adb_crack_index* c, const adb_segment* seg,
         while (i < j) {
             while (i < j && amts[perm[i]] < pivot) i++;
             while (i < j && amts[perm[j - 1]] >= pivot) j--;
-            if (i < j) { uint32_t t = perm[i]; perm[i] = perm[j - 1]; perm[j - 1] = t; i++; j--; }
+            if (i < j) {
+                uint32_t t = perm[i]; perm[i] = perm[j - 1]; perm[j - 1] = t;
+                if (c->st_by_perm) { uint8_t u = c->st_by_perm[i]; c->st_by_perm[i] = c->st_by_perm[j - 1]; c->st_by_perm[j - 1] = u; }
+                i++; j--;
+            }
         }
     } else if (col == COL_TS) {
         const int64_t* tss = seg->tss;
@@ -2545,7 +2573,8 @@ static uint32_t crack_ensure_bound(adb_crack_index* c, const adb_segment* seg,
             c->bounds = nb;
             c->bcap = ncap;
             c->bytes_used = sizeof(adb_crack_index) + (size_t)c->nrows * sizeof(uint32_t) +
-                            (size_t)c->bcap * sizeof(adb_crack_bound);
+                            (size_t)c->bcap * sizeof(adb_crack_bound) +
+                            (c->st_by_perm ? (size_t)c->nrows : 0);
         }
     }
     if (c->nbounds < c->bcap) {
@@ -3530,11 +3559,19 @@ int64_t adb_c_cat_count_status_amt(void* cp, int64_t status, int64_t lo, int64_t
             uint32_t sc1 = 0, sc2 = 0;
             uint32_t p1 = crack_ensure_bound(ck, seg, lo, &sc1);
             uint32_t p2 = crack_ensure_bound(ck, seg, hi + 1, &sc2);
-            const uint32_t* perm = ck->perm;
-            const int32_t* sts = seg->statuses;
             int64_t cnt = 0;
-            for (uint32_t j = p1; j < p2; j++) {
-                if ((int64_t)sts[perm[j]] == status) cnt++;
+            if (ck->st_by_perm && status >= 0 && status < 255) {
+                const uint8_t* sp = ck->st_by_perm;
+                const uint8_t want = (uint8_t)status;
+                for (uint32_t j = p1; j < p2; j++) {
+                    cnt += (sp[j] == want);
+                }
+            } else {
+                const uint32_t* perm = ck->perm;
+                const int32_t* sts = seg->statuses;
+                for (uint32_t j = p1; j < p2; j++) {
+                    if ((int64_t)sts[perm[j]] == status) cnt++;
+                }
             }
             total += cnt;
             g_last_scanned = (int64_t)(sc1 + sc2 + (p2 > p1 ? p2 - p1 : 0));
@@ -3597,7 +3634,10 @@ int64_t adb_c_cat_should_decide(void* cp) {
     for (int t = 1; t <= 6; t++) {
         if (c->win_unidx_cnt[t] > max_unidx) max_unidx = c->win_unidx_cnt[t];
     }
-    if (max_unidx < 3) {
+    /* Even when every query is flagged indexed, a window whose queries burned more
+     * than the time threshold is not actually served well (e.g. Q4_STATUS_AMT using a
+     * status index on segments that lack an amount crack). Let Aura decide then. */
+    if (max_unidx < 3 && c->win_scan_us < (c->time_threshold_ms > 0 ? c->time_threshold_ms : 1000) * 1000) {
         /* Converged steady state: reset window in C without stalling hot path */
         c->win_queries = 0;
         c->win_scan_us = 0;
