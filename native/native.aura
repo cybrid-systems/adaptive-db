@@ -33,7 +33,8 @@
         adb-cat-sample-arg adb-cat-sample-tag adb-cat-exec-line adb-cat-exec-status adb-cat-exec-saved adb-cat-read-exec-status adb-cat-saved-line adb-cat-line-from-reader adb-cat-schedule-amount-sort!
         adb-cat-snap-tot adb-cat-snap-unidx adb-cat-snap-scan-us adb-cat-snap-wall-ms
         adb-cat-last-trigger adb-cat-take-max-query-us adb-cat-tpl-sample-arg adb-cat-tpl-sample-tag
-        adb-cat-set-time-threshold! adb-delta-push-csv-shard! adb-delta-merge-shards! adb-delta-shard-rows adb-cat-insert-line)
+        adb-cat-set-time-threshold! adb-delta-push-csv-shard! adb-delta-merge-shards! adb-delta-shard-rows adb-cat-insert-line
+        adb-wal-open adb-wal-close! adb-wal-append-row! adb-wal-append-seg! adb-wal-sync! adb-wal-replay adb-wal-stats adb-cat-set-wal! adb-wal-append-raw!)
 
 (require "std/fs" all:)
 
@@ -138,6 +139,15 @@
 (define *f-cat-line-from-reader* #f)
 (define *f-cat-schedule-amount-sort* #f)
 (define *f-cat-snap-tot* #f)
+(define *f-wal-open* #f)
+(define *f-wal-close* #f)
+(define *f-wal-append-row* #f)
+(define *f-wal-append-seg* #f)
+(define *f-wal-sync* #f)
+(define *f-wal-stat-at* #f)
+(define *f-wal-replay* #f)
+(define *f-cat-set-wal* #f)
+(define *f-wal-append-raw* #f)
 (define *f-cat-snap-unidx* #f)
 (define *f-cat-snap-scan* #f)
 (define *f-cat-snap-wall* #f)
@@ -275,6 +285,15 @@
                           (set! *f-delta-merge-shards* (c-func lib "adb_c_delta_merge_shards" "(Handle:adb-seg) -> Int"))
                           (set! *f-delta-shard-rows* (c-func lib "adb_c_delta_shard_rows" "(Handle:adb-seg Int) -> Int"))
                           (set! *f-cat-insert-line* (c-func lib "adb_c_cat_insert_line" "(Handle:adb-cat String) -> String"))
+                          (set! *f-wal-open* (c-func lib "adb_c_wal_open" "(String Int) -> Opaque"))
+                          (set! *f-wal-close* (c-func lib "adb_c_wal_close" "(Opaque) -> Void"))
+                          (set! *f-wal-append-row* (c-func lib "adb_c_wal_append_row" "(Handle:adb-wal Int Int Int Int Int String) -> Int"))
+                          (set! *f-wal-append-seg* (c-func lib "adb_c_wal_append_seg" "(Handle:adb-wal Handle:adb-seg Int Int) -> Int"))
+                          (set! *f-wal-sync* (c-func lib "adb_c_wal_sync" "(Handle:adb-wal) -> Int"))
+                          (set! *f-wal-stat-at* (c-func lib "adb_c_wal_stat_at" "(Handle:adb-wal Int) -> Int"))
+                          (set! *f-wal-replay* (c-func lib "adb_c_wal_replay" "(String Int) -> Opaque"))
+                          (set! *f-cat-set-wal* (c-func lib "adb_c_cat_set_wal" "(Handle:adb-cat Handle:adb-wal) -> Void"))
+                          (set! *f-wal-append-raw* (c-func lib "adb_c_wal_append_raw" "(String String) -> Int"))
                           (set! *adb-native-ok* #t)
                           #t)
                         (begin (set! *adb-native-ok* #f) #f))))
@@ -586,3 +605,39 @@
 (define (adb-delta-shard-rows h shard) (*f-delta-shard-rows* h shard))
 
 (define (adb-cat-insert-line ch line) (*f-cat-insert-line* ch line))
+
+;; --- Append-Only WAL Persistence wrappers ---
+(define (adb-wal-open path sync-mode)
+  (define p (*f-wal-open* path sync-mode))
+  (if (= (*c-opaque->int* p) 0)
+      (error "adb-wal-open: failed to open" path)
+      (*c-handle* p *f-wal-close* "adb-wal")))
+
+(define (adb-wal-close! wh) (*c-close!* wh))
+(define (adb-wal-append-row! wh id ts ten st amt tag) (*f-wal-append-row* wh id ts ten st amt tag))
+(define (adb-wal-append-seg! wh sh start nrows) (*f-wal-append-seg* wh sh start nrows))
+(define (adb-wal-sync! wh) (*f-wal-sync* wh))
+(define (adb-wal-stats wh)
+  (vector (*f-wal-stat-at* wh 0)
+          (*f-wal-stat-at* wh 1)
+          (*f-wal-stat-at* wh 2)
+          (*f-wal-stat-at* wh 3)
+          (*f-wal-stat-at* wh 4)
+          (*f-wal-stat-at* wh 5)))
+
+(define (adb-wal-replay path chunk-size)
+  (define lst (*f-wal-replay* path chunk-size))
+  (if (= (*c-opaque->int* lst) 0)
+      (make-vector 0 #f)
+      (let* ((n (*f-list-len* lst))
+             (out (make-vector n #f)))
+        (let loop ((i 0))
+          (when (< i n)
+            (vector-set! out i (wrap-seg-ptr (*f-list-take* lst i)))
+            (loop (+ i 1))))
+        (*f-list-free* lst)
+        out)))
+
+(define (adb-cat-set-wal! ch wh) (*f-cat-set-wal* ch wh))
+
+(define (adb-wal-append-raw! path s) (*f-wal-append-raw* path s))

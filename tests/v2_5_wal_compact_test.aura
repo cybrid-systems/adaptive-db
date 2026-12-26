@@ -1,0 +1,126 @@
+; tests/v2_5_wal_compact_test.aura — Compact columnar encoding + Append-Only WAL persistence & crash recovery
+(require "std/fs" all:)
+(require "std/io" all:)
+(require "db" all:)
+(require "storage/schema" all:)
+(require "storage/segment" all:)
+(require "storage/catalog" all:)
+(require "native/native" all:)
+
+(define (check cond msg)
+  (when (not cond)
+    (error (string-append "FAIL: " msg))))
+
+(define (test-compact-and-wal)
+  (define tmp-dir (string-append "/tmp/adb_test_wal_v25_" (number->string (current-time))))
+  (define wal-path (string-append tmp-dir "/test.wal"))
+
+  ;; 1. Compact columnar storage + WAL normal mode
+  (define db1 (db-open ":memory:"))
+  (db-enable-wal! db1 wal-path "normal")
+  (check (db-wal-enabled? db1) "wal enabled")
+
+  ;; Insert 2000 stride-1 rows via CSV batches
+  (let loop ((b 0))
+    (when (< b 20)
+      (define base (+ (* b 100) 1))
+      (define lines
+        (let rloop ((k 0) (acc ""))
+          (if (>= k 100)
+              acc
+              (let* ((id (+ base k))
+                     (ts (+ 1700000000000 id))
+                     (ten (+ (modulo id 500) 1))
+                     (st (modulo id 5))
+                     (amt (modulo (* id 37) 50000))
+                     (tag (if (= (modulo id 2) 0) "web" "api"))
+                     (ln (string-append (number->string id) ","
+                                        (number->string ts) ","
+                                        (number->string ten) ","
+                                        (number->string st) ","
+                                        (number->string amt) ","
+                                        tag "\n")))
+                (rloop (+ k 1) (string-append acc ln))))))
+      (db-insert-csv! db1 lines)
+      (loop (+ b 1))))
+
+  ;; Insert 50 more rows via single-row API and shard API
+  (let loop ((k 1))
+    (when (<= k 25)
+      (define id (+ 2000 k))
+      (db-insert-cols! db1 id (+ 1700000000000 id) 42 3 9999 "risk")
+      (loop (+ k 1))))
+  (db-insert-csv-shard! db1 2 "2026,1700000002026,42,3,12345,risk\n2027,1700000002027,42,3,54321,billing\n")
+
+  (db-freeze-delta! db1)
+
+  (define expected-rows (db-row-count db1))
+  (define expected-csum (db-checksum db1))
+  (check (= expected-rows 2027) "row count 2027")
+
+  ;; Check compact columnar storage: < 16 bytes/row on frozen segment
+  (define segs (catalog-segments (db-catalog db1)))
+  (check (> (length segs) 0) "has frozen segment")
+  (define s0 (car segs))
+  (define nb (segment-native-bytes s0))
+  (check (and nb (< nb (* (segment-nrows s0) 16))) "compact segment < 16 B/row")
+
+  ;; Verify WAL stats before close
+  (define ws1 (db-wal-stats db1))
+  (check (> (hash-ref ws1 "lsn") 0) "wal lsn > 0")
+  (check (> (hash-ref ws1 "bytes_written") 16) "wal bytes > 16")
+  (check (= (hash-ref ws1 "rows_logged") 2027) "wal rows_logged == 2027")
+  (check (> (hash-ref ws1 "sync_count") 0) "wal sync_count > 0")
+
+  ;; Query before close
+  (define q-before (db-query db1 (list 'and (list 'eq "tenant_id" 42) (list 'eq "status" 3))))
+  (db-close db1)
+  (check (file-exists? wal-path) "wal file exists on disk after close")
+
+  ;; 2. Restart & replay from WAL -> exact checksum & query match
+  (define db2 (db-open ":memory:"))
+  (define replayed (db-enable-wal! db2 wal-path "full"))
+  (check (= replayed 2027) "replayed 2027 rows")
+  (check (= (db-row-count db2) expected-rows) "recovered row count matches")
+  (check (= (db-checksum db2) expected-csum) "recovered checksum matches")
+  (define q-after (db-query db2 (list 'and (list 'eq "tenant_id" 42) (list 'eq "status" 3))))
+  (check (= (length q-after) (length q-before)) "recovered query matches")
+
+  ;; Append 1 more row in sync=full mode (forces immediate fdatasync)
+  (define syncs-before (hash-ref (db-wal-stats db2) "sync_count"))
+  (db-insert-cols! db2 2028 1700000002028 42 3 77777 "billing")
+  (define syncs-after (hash-ref (db-wal-stats db2) "sync_count"))
+  (check (> syncs-after syncs-before) "full mode fdatasync on insert")
+  (define csum2 (db-checksum db2))
+  (db-close db2)
+
+  ;; 3. Simulate crash with torn trailing bytes (17 garbage bytes appended to WAL)
+  (adb-wal-append-raw! wal-path "TORN_TAIL_1234567")
+
+  ;; Reopen: must recover all 2028 committed rows and truncate the 17 torn bytes
+  (define db3 (db-open ":memory:"))
+  (define replayed3 (db-enable-wal! db3 wal-path "normal"))
+  (check (= replayed3 2028) "crash recovery replayed 2028 rows")
+  (check (= (db-row-count db3) 2028) "crash recovery row count == 2028")
+  (check (= (db-checksum db3) csum2) "crash recovery checksum matches")
+  (define ws3 (db-wal-stats db3))
+  (check (= (hash-ref ws3 "truncated_tail_bytes") 17) "truncated 17 torn bytes")
+
+  ;; Append another row after torn-tail recovery and verify second restart
+  (db-insert-cols! db3 2029 1700000002029 7 1 88888 "web")
+  (define csum3 (db-checksum db3))
+  (db-close db3)
+
+  (define db4 (db-open ":memory:"))
+  (define replayed4 (db-enable-wal! db4 wal-path "off"))
+  (check (= replayed4 2029) "post-recovery restart replayed 2029 rows")
+  (check (= (db-checksum db4) csum3) "post-recovery checksum matches")
+  (db-close db4)
+
+  #t)
+
+(when (db-native-enabled?)
+  (test-compact-and-wal))
+
+(display "OK")
+(newline)

@@ -173,7 +173,9 @@ def run_benchmark(
     if phase_secs is None:
         phase_secs = 15.0 if scale == "smoke" else 60.0
 
-    base_rows = load_csv_rows(meta["events_path"])
+    need_base_rows = verify_ref or (not hasattr(engine, "load_csv"))
+    base_rows = load_csv_rows(meta["events_path"]) if need_base_rows else []
+    rows_loaded_count = len(base_rows) if need_base_rows else int(meta["rows"])
     extra_rows = load_csv_rows(meta["inserts_path"])
     extra_idx = 0
 
@@ -357,17 +359,19 @@ def run_benchmark(
         "config": {
             "scale": scale,
             "seed": seed,
-            "rows_loaded": len(base_rows),
+            "rows_loaded": rows_loaded_count,
             "phase_secs": phase_secs,
             "batch_size": batch_size,
             "events_sha256": meta["events_sha256"],
         },
         "load_sec": load_sec,
-        "load_ops_per_sec": round(len(base_rows) / max(1e-6, load_sec), 2),
+        "load_ops_per_sec": round(rows_loaded_count / max(1e-6, load_sec), 2),
         "explain_plans": explain_plans,
         "checksums": checksums,
         "phases": phases,
         "peak_rss_mb": round(peak_rss_mb() + (engine.extra_peak_rss_mb() if hasattr(engine, "extra_peak_rss_mb") else 0.0), 2),
+        "runner_peak_rss_mb": peak_rss_mb(),
+        "engine_peak_rss_mb": round(engine.extra_peak_rss_mb(), 2) if hasattr(engine, "extra_peak_rss_mb") else peak_rss_mb(),
         "final_disk_bytes": engine.disk_bytes(),
         "total_conflict_retries": engine.conflict_retries,
     }

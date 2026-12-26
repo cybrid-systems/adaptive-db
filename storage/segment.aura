@@ -1,7 +1,7 @@
 ; storage/segment.aura — immutable columnar Segment (pure Aura + optional C11 native data plane)
 ; (require "storage/segment" all:)
 
-(export segment-from-columns segment-from-native-handle segment-load-csv-native
+(export segment-from-columns segment-from-native-handle segment-load-csv-native segment-load-wal-native
         segment-native-handle segment-native-bytes segment-free!
         segment-nrows segment-checksum
         segment-zonemap segment-row-ref segment-scan segment-count segment-agg-status
@@ -84,6 +84,14 @@
 
 (define (segment-load-csv-native path chunk-size)
   (define hs (adb-seg-load-csv path chunk-size))
+  (define m (vector-length hs))
+  (let loop ((i 0) (acc '()))
+    (if (>= i m)
+        (reverse acc)
+        (loop (+ i 1) (cons (segment-from-native-handle (vector-ref hs i)) acc)))))
+
+(define (segment-load-wal-native path chunk-size)
+  (define hs (adb-wal-replay path chunk-size))
   (define m (vector-length hs))
   (let loop ((i 0) (acc '()))
     (if (>= i m)

@@ -39,10 +39,12 @@ class AdaptiveDBEngine(BaseSQLEngine):
         adaptive: bool = True,
         budget_ratio: float = 0.20,
         window_size: int = 100,
+        wal_sync: str = "none",
     ):
         self.db_path = db_path
+        self.wal_sync = wal_sync
         self.profile = "adaptive" if adaptive else "no-adaptive"
-        self.journal_mode = "in-memory+snapshot"
+        self.journal_mode = "in-memory+snapshot" if wal_sync == "none" else f"wal-{wal_sync}"
         self.conflict_retries = 0
         self.adaptive = adaptive
         self.budget_ratio = budget_ratio
@@ -59,6 +61,7 @@ class AdaptiveDBEngine(BaseSQLEngine):
             "observer_window_size": window_size,
             "segment_rows": 65536,
             "storage_mode": "immutable-segment+delta+zonemap",
+            "wal_sync": wal_sync,
         }
 
     def _send(self, line: str) -> None:
@@ -94,7 +97,11 @@ class AdaptiveDBEngine(BaseSQLEngine):
             bufsize=-1,
             env=env,
         )
-        self._send(f"OPEN\t{1 if self.adaptive else 0}\t{self.budget_ratio}\t{self.window_size}\t{self.db_path}")
+        if self.wal_sync != "none":
+            wal_file = f"{self.db_path}.wal"
+            if os.path.exists(wal_file):
+                os.remove(wal_file)
+        self._send(f"OPEN\t{1 if self.adaptive else 0}\t{self.budget_ratio}\t{self.window_size}\t{self.db_path}\t{self.wal_sync}")
         resp = self._readline()
         if not resp.startswith("OK"):
             raise RuntimeError(f"OPEN failed: {resp}")
@@ -350,7 +357,10 @@ class AdaptiveDBEngine(BaseSQLEngine):
         }
 
     def disk_bytes(self) -> int:
-        # In-memory columnar engine; logical data footprint reported separately in adaptive_telemetry
+        if self.wal_sync != "none":
+            wal_file = f"{self.db_path}.wal"
+            if os.path.exists(wal_file):
+                return os.path.getsize(wal_file)
         return 0
 
     def version_info(self) -> dict[str, Any]:
@@ -383,6 +393,7 @@ def main():
     ap.add_argument("--data", default=None)
     ap.add_argument("--out", required=True)
     ap.add_argument("--no-ref-verify", action="store_true")
+    ap.add_argument("--wal-sync", choices=["none", "off", "normal", "full"], default="none")
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -391,15 +402,18 @@ def main():
         generate_dataset(args.scale, args.seed, data_dir)
 
     adaptive_on = args.adaptive == "on"
-    cfg_id = "adaptive-db" if adaptive_on else "adaptive-db-off"
+    wal_sfx = "" if args.wal_sync == "none" else f"-wal-{args.wal_sync}"
+    cfg_id = ("adaptive-db" if adaptive_on else "adaptive-db-off") + wal_sfx
 
     for run_idx in range(1, args.repeat + 1):
-        snap_path = os.path.join(args.out, f"adaptive_{args.adaptive}_r{run_idx}.snap")
+        file_sfx = "" if args.wal_sync == "none" else f"_wal_{args.wal_sync}"
+        snap_path = os.path.join(args.out, f"adaptive_{args.adaptive}{file_sfx}_r{run_idx}.snap")
         engine = AdaptiveDBEngine(
             db_path=snap_path,
             adaptive=adaptive_on,
             budget_ratio=args.budget_ratio,
             window_size=args.window_size,
+            wal_sync=args.wal_sync,
         )
         res = run_benchmark(
             engine=engine,
@@ -411,7 +425,7 @@ def main():
         )
         res["run_index"] = run_idx
         res["config_id"] = cfg_id
-        out_file = os.path.join(args.out, f"adaptive_{args.adaptive}_r{run_idx}.json")
+        out_file = os.path.join(args.out, f"adaptive_{args.adaptive}{file_sfx}_r{run_idx}.json")
         with open(out_file, "w", encoding="utf-8") as f:
             json.dump(res, f, indent=2)
         if not res["checksums"]["all_ok"]:
