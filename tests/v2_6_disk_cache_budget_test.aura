@@ -1,0 +1,162 @@
+; tests/v2_6_disk_cache_budget_test.aura — Disk-backed .seg + bounded LRU column cache + WAL checkpoint + cold-start recovery
+
+(require "db" all:)
+(require "native/native" all:)
+(require "std/fs" all:)
+
+(define (assert-true cond msg)
+  (when (not cond)
+    (error (string-append "FAIL: " msg))))
+
+(define (assert-eq a b msg)
+  (when (not (equal? a b))
+    (error (string-append "FAIL: " msg " got=" (number->string a) " expected=" (number->string b)))))
+
+(define (run-disk-cache-tests)
+  (define test-dir (string-append "/tmp/adb_v2_6_disk_cache_" (number->string (current-time))))
+
+  ;; Budget: 256 KB — smaller than 4 segments x 20,000 rows (~640 KB compact columns) so LRU eviction MUST fire!
+  (define budget (* 256 1024))
+
+  (define db1 (db-open ":memory:"))
+  (db-set-adaptive! db1 #t)
+  (define rec0 (db-enable-disk-store! db1 test-dir budget "normal"))
+  (assert-eq rec0 0 "initial open recovers 0 rows")
+  (assert-true (db-disk-enabled? db1) "disk store enabled")
+
+  ;; Write 4 segments of 20,000 rows each = 80,000 rows (flushed to .seg + WAL checkpointed)
+  (define tags (vector "web" "ios" "android" "api" "batch"))
+  (define expected-sum-id 0)
+  (define expected-q3-c1 0)
+  (define expected-q3-s1 0)
+  (define expected-q3-c2 0)
+  (define expected-q3-s2 0)
+
+  (let seg-loop ((s 0))
+    (when (< s 4)
+      (let row-loop ((r 0))
+        (when (< r 20000)
+          (let* ((id (+ (* s 20000) r 1))
+                 (ts (+ 1700000000000 id))
+                 (ten (+ 1 (modulo id 16)))
+                 (st (modulo id 5))
+                 (amt (+ 100 (modulo (* id 7919) 100000)))
+                 (tag (vector-ref tags (modulo id 5))))
+            (db-insert-cols! db1 id ts ten st amt tag)
+            (set! expected-sum-id (+ expected-sum-id id))
+            (when (and (>= ts 1700000010000) (<= ts 1700000070000) (>= amt 50000))
+              (when (= st 2)
+                (set! expected-q3-c1 (+ expected-q3-c1 1))
+                (set! expected-q3-s1 (+ expected-q3-s1 amt)))
+              (when (= st 3)
+                (set! expected-q3-c2 (+ expected-q3-c2 1))
+                (set! expected-q3-s2 (+ expected-q3-s2 amt)))))
+          (row-loop (+ r 1))))
+      (db-freeze-delta! db1)
+      (seg-loop (+ s 1))))
+
+  ;; Write 500 un-checkpointed rows (stay in delta + active.wal)
+  (let tail-loop ((r 0))
+    (when (< r 500)
+      (let* ((id (+ 80001 r))
+             (ts (+ 1700000000000 id))
+             (ten (+ 1 (modulo id 16)))
+             (st (modulo id 5))
+             (amt (+ 100 (modulo (* id 7919) 100000)))
+             (tag (vector-ref tags (modulo id 5))))
+        (db-insert-cols! db1 id ts ten st amt tag)
+        (set! expected-sum-id (+ expected-sum-id id)))
+      (tail-loop (+ r 1))))
+
+  (define cs1 (db-cache-stats db1))
+  (assert-eq (hash-ref cs1 "flush_segs") 4 "4 segments flushed to .seg")
+  (assert-true (> (hash-ref cs1 "flush_bytes") 0) "flush_bytes > 0")
+  (assert-true (<= (hash-ref cs1 "used_bytes") budget) "used_bytes strictly <= budget after flush")
+  (assert-true (> (hash-ref cs1 "evictions") 0) "LRU evictions must fire under 256KB budget")
+
+  (define ws1 (db-wal-stats db1))
+  ;; WAL was truncated on 4th freeze, so it only holds the 500-row tail (< 64 KB)
+  (assert-true (< (hash-ref ws1 "bytes_written") 65536) "WAL checkpoint truncated old segments")
+
+  (db-close db1)
+
+  ;; --- Phase 2: Cold-start restart from .seg manifest + WAL tail ---
+  (define db2 (db-open ":memory:"))
+  (db-set-adaptive! db2 #t)
+  (define rec2 (db-enable-disk-store! db2 test-dir budget "normal"))
+  (assert-eq rec2 80500 "cold-start recovers 80000 .seg rows + 500 WAL rows")
+  (assert-eq (db-checksum db2) expected-sum-id "checksum matches after cold-start")
+
+  ;; Verify ZERO column data eagerly loaded into cache on cold start!
+  (define cs2-cold (db-cache-stats db2))
+  (assert-eq (hash-ref cs2-cold "used_bytes") 0 "cold-start loads 0 column bytes into RAM")
+  (assert-eq (hash-ref cs2-cold "resident_cols") 0 "cold-start has 0 resident columns")
+
+  ;; Run queries that touch cold .seg columns via pread + LRU eviction
+  (define pk1 (db-fast-pk-tsv db2 12345))
+  (assert-eq (car pk1) 1 "PK query in cold seg 1 finds 1 row")
+
+  (define pk-tail (db-fast-pk-tsv db2 80250))
+  (assert-eq (car pk-tail) 1 "PK query in WAL tail finds 1 row")
+
+  (define agg (db-fast-agg-status db2 1700000010000 1700000070000 50000 2 3))
+  (assert-eq (length agg) 2 "Q3 returns 2 status groups")
+  (assert-eq (cadr (car agg)) expected-q3-c1 "Q3 status 2 count matches across cold .seg files")
+  (assert-eq (caddr (car agg)) expected-q3-s1 "Q3 status 2 sum matches across cold .seg files")
+  (assert-eq (cadr (cadr agg)) expected-q3-c2 "Q3 status 3 count matches across cold .seg files")
+  (assert-eq (caddr (cadr agg)) expected-q3-s2 "Q3 status 3 sum matches across cold .seg files")
+
+  ;; Run Q1_TENANT_TS, Q2, Q4_TAG_STATUS, Q4_STATUS_AMT to exercise all columns + eviction + cache hits
+  (define t-res (db-fast-tenant-ts-tsv db2 3 1700000000001 1700000080500 50))
+  (assert-eq (car t-res) 50 "Q1 tenant_ts returns 50 rows")
+  (define inc-res (db-fast-incident-tsv db2 3 2 "android" 1700000000001 20))
+  (assert-true (>= (car inc-res) 0) "Q2 incident runs cleanly")
+  (define ts-res (db-fast-tag-status-tsv db2 "web" 0 50))
+  (assert-eq (car ts-res) 50 "Q4 tag_status returns 50 rows")
+  (define sa-cnt (db-fast-count-status-amt db2 1 10000 60000))
+  (assert-true (> sa-cnt 0) "Q4 status_amt > 0")
+
+  ;; Re-run hot Q3 to exercise cache hits
+  (define agg2 (db-fast-agg-status db2 1700000010000 1700000070000 50000 2 3))
+  (assert-eq (cadr (car agg2)) expected-q3-c1 "repeated Q3 deterministic c1")
+  (assert-eq (caddr (car agg2)) expected-q3-s1 "repeated Q3 deterministic s1")
+
+  (define cs2-hot (db-cache-stats db2))
+  (assert-true (> (hash-ref cs2-hot "misses") 0) "cache misses > 0 on cold reads")
+  (assert-true (> (hash-ref cs2-hot "pread_ops") 0) "pread_ops > 0")
+  (assert-true (> (hash-ref cs2-hot "pread_bytes") 0) "pread_bytes > 0")
+  (assert-true (> (hash-ref cs2-hot "hits") 0) "cache hits > 0 on repeated reads")
+  (assert-true (> (hash-ref cs2-hot "evictions") 0) "cache evictions > 0 under 256KB budget")
+  (assert-true (<= (hash-ref cs2-hot "used_bytes") budget) "used_bytes <= budget after all queries")
+
+  ;; Row materialization (returns full rows incl. tag) must reload evicted columns:
+  ;; adb_c_seg_row_tag previously dereferenced an evicted (NULL) tag column.
+  (define all-rows (db-scan-all db2))
+  (assert-eq (length all-rows) 80500 "db-scan-all materializes all rows after LRU eviction")
+  (define pk-rows (db-query db2 '(pk 12345)))
+  (assert-eq (length pk-rows) 1 "pk row materialization after LRU eviction")
+  (assert-true (string=? (row-tag (car pk-rows)) "web") "materialized tag string is correct after LRU eviction")
+  (define ten-rows (db-query db2 '(eq "tenant_id" 3)))
+  (assert-eq (length ten-rows) 5032 "tenant row materialization after LRU eviction")
+  (db-close db2)
+
+  ;; --- Phase 3: Torn WAL tail recovery alongside .seg manifest ---
+  (define wpath (string-append test-dir "/active.wal"))
+  (assert-eq (adb-wal-append-raw! wpath "TORN_TAIL_19_BYTES!") 19 "append 19-byte torn tail")
+
+  (define db3 (db-open ":memory:"))
+  (define rec3 (db-enable-disk-store! db3 test-dir budget "normal"))
+  (assert-eq rec3 80500 "recovery after torn WAL tail preserves all 80500 rows")
+  (assert-eq (db-checksum db3) expected-sum-id "checksum intact after torn WAL tail")
+  (assert-eq (hash-ref (db-wal-stats db3) "truncated_tail_bytes") 19 "truncated_tail_bytes == 19")
+  (db-close db3)
+
+  (define db4 (db-open ":memory:"))
+  (define rec4 (db-enable-disk-store! db4 test-dir budget "normal"))
+  (assert-eq rec4 80500 "clean reopen after truncation")
+  (assert-eq (hash-ref (db-wal-stats db4) "truncated_tail_bytes") 0 "truncated_tail_bytes == 0")
+  (db-close db4))
+
+(when (adb-native-enabled?)
+  (run-disk-cache-tests))
+(display "OK") (newline)

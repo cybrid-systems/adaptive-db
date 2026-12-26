@@ -40,11 +40,19 @@ class AdaptiveDBEngine(BaseSQLEngine):
         budget_ratio: float = 0.20,
         window_size: int = 100,
         wal_sync: str = "none",
+        disk_store: bool = False,
+        cache_budget_mb: int = 0,
     ):
         self.db_path = db_path
         self.wal_sync = wal_sync
+        self.disk_store = disk_store
+        self.cache_budget_mb = cache_budget_mb
         self.profile = "adaptive" if adaptive else "no-adaptive"
-        self.journal_mode = "in-memory+snapshot" if wal_sync == "none" else f"wal-{wal_sync}"
+        if disk_store:
+            sm = wal_sync if wal_sync != "none" else "normal"
+            self.journal_mode = f"disk-seg+wal-{sm}"
+        else:
+            self.journal_mode = "in-memory+snapshot" if wal_sync == "none" else f"wal-{wal_sync}"
         self.conflict_retries = 0
         self.adaptive = adaptive
         self.budget_ratio = budget_ratio
@@ -60,8 +68,10 @@ class AdaptiveDBEngine(BaseSQLEngine):
             "index_budget_ratio": budget_ratio,
             "observer_window_size": window_size,
             "segment_rows": 65536,
-            "storage_mode": "immutable-segment+delta+zonemap",
+            "storage_mode": "disk-immutable-seg+lru-cache+wal" if disk_store else "immutable-segment+delta+zonemap",
             "wal_sync": wal_sync,
+            "disk_store": disk_store,
+            "cache_budget_mb": cache_budget_mb,
         }
 
     def _send(self, line: str) -> None:
@@ -97,11 +107,19 @@ class AdaptiveDBEngine(BaseSQLEngine):
             bufsize=-1,
             env=env,
         )
-        if self.wal_sync != "none":
+        if self.disk_store:
+            seg_dir = f"{self.db_path}.segs"
+            if os.path.isdir(seg_dir):
+                for fn in os.listdir(seg_dir):
+                    try:
+                        os.remove(os.path.join(seg_dir, fn))
+                    except OSError:
+                        pass
+        elif self.wal_sync != "none":
             wal_file = f"{self.db_path}.wal"
             if os.path.exists(wal_file):
                 os.remove(wal_file)
-        self._send(f"OPEN\t{1 if self.adaptive else 0}\t{self.budget_ratio}\t{self.window_size}\t{self.db_path}\t{self.wal_sync}")
+        self._send(f"OPEN\t{1 if self.adaptive else 0}\t{self.budget_ratio}\t{self.window_size}\t{self.db_path}\t{self.wal_sync}\t{1 if self.disk_store else 0}\t{self.cache_budget_mb}")
         resp = self._readline()
         if not resp.startswith("OK"):
             raise RuntimeError(f"OPEN failed: {resp}")
@@ -344,6 +362,7 @@ class AdaptiveDBEngine(BaseSQLEngine):
             "decision_log": dlog,
             "rebind_log": rlog,
             "churn_counts": churn,
+            "cache_stats": self.cache_stats() if self.disk_store else {},
         }
 
     def explain_plans(self) -> dict[str, list[str]]:
@@ -356,12 +375,42 @@ class AdaptiveDBEngine(BaseSQLEngine):
             "q4_status_amt": ["Adaptive local inverted(status) + Database Cracking on amount + mutate:rebind"],
         }
 
+    def cache_stats(self) -> dict[str, int]:
+        with self._lock:
+            self._send("CACHE_STATS")
+            p = self._readline().split("\t")
+        if len(p) >= 13 and p[0] == "CACHE_STATS":
+            return {
+                "budget_bytes": int(p[1]),
+                "used_bytes": int(p[2]),
+                "peak_used_bytes": int(p[3]),
+                "hits": int(p[4]),
+                "misses": int(p[5]),
+                "evictions": int(p[6]),
+                "evicted_bytes": int(p[7]),
+                "pread_ops": int(p[8]),
+                "pread_bytes": int(p[9]),
+                "flush_segs": int(p[10]),
+                "flush_bytes": int(p[11]),
+                "resident_cols": int(p[12]),
+            }
+        return {}
+
     def disk_bytes(self) -> int:
+        total = 0
+        if self.disk_store:
+            seg_dir = f"{self.db_path}.segs"
+            if os.path.isdir(seg_dir):
+                for fn in os.listdir(seg_dir):
+                    fp = os.path.join(seg_dir, fn)
+                    if os.path.isfile(fp):
+                        total += os.path.getsize(fp)
+            return total
         if self.wal_sync != "none":
             wal_file = f"{self.db_path}.wal"
             if os.path.exists(wal_file):
-                return os.path.getsize(wal_file)
-        return 0
+                total += os.path.getsize(wal_file)
+        return total
 
     def version_info(self) -> dict[str, Any]:
         return {
@@ -394,6 +443,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--no-ref-verify", action="store_true")
     ap.add_argument("--wal-sync", choices=["none", "off", "normal", "full"], default="none")
+    ap.add_argument("--disk-store", action="store_true")
+    ap.add_argument("--cache-budget-mb", type=int, default=0)
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -402,11 +453,12 @@ def main():
         generate_dataset(args.scale, args.seed, data_dir)
 
     adaptive_on = args.adaptive == "on"
+    disk_sfx = f"-disk-c{args.cache_budget_mb}m" if args.disk_store else ""
     wal_sfx = "" if args.wal_sync == "none" else f"-wal-{args.wal_sync}"
-    cfg_id = ("adaptive-db" if adaptive_on else "adaptive-db-off") + wal_sfx
+    cfg_id = ("adaptive-db" if adaptive_on else "adaptive-db-off") + disk_sfx + wal_sfx
 
     for run_idx in range(1, args.repeat + 1):
-        file_sfx = "" if args.wal_sync == "none" else f"_wal_{args.wal_sync}"
+        file_sfx = (f"_disk_c{args.cache_budget_mb}m" if args.disk_store else "") + ("" if args.wal_sync == "none" else f"_wal_{args.wal_sync}")
         snap_path = os.path.join(args.out, f"adaptive_{args.adaptive}{file_sfx}_r{run_idx}.snap")
         engine = AdaptiveDBEngine(
             db_path=snap_path,
@@ -414,6 +466,8 @@ def main():
             budget_ratio=args.budget_ratio,
             window_size=args.window_size,
             wal_sync=args.wal_sync,
+            disk_store=args.disk_store,
+            cache_budget_mb=args.cache_budget_mb,
         )
         res = run_benchmark(
             engine=engine,

@@ -36,3 +36,4 @@ jobs:
           aura run tests/w2_1_cracking_budget_gc_test.aura --quiet --preset dev --grant ffi
           aura run tests/v2_3_native_index_crack_test.aura --quiet --preset dev --grant ffi
           aura run tests/v2_5_wal_compact_test.aura --quiet --preset dev --grant ffi
+          aura run tests/v2_6_disk_cache_budget_test.aura --quiet --preset dev --grant ffi

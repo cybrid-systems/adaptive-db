@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Unified benchmark engine drivers for SQLite, Turso (WAL & MVCC), and adaptive-db."""
+import csv
 import importlib.metadata
 import os
 import sqlite3
@@ -107,12 +108,14 @@ def db_disk_bytes(db_path: str) -> int:
 class BaseSQLEngine:
     engine_name = "base"
 
-    def __init__(self, db_path: str, profile: str, journal_mode: str = "wal"):
+    def __init__(self, db_path: str, profile: str, journal_mode: str = "wal", cache_mb: int = 0, sync_mode: str = "normal"):
         if profile not in PROFILE_INDEXES:
             raise ValueError(f"Unknown profile: {profile}")
         self.db_path = db_path
         self.profile = profile
         self.journal_mode = journal_mode.lower()
+        self.cache_mb = cache_mb
+        self.sync_mode = sync_mode.upper()
         self.conn = None
         self.pragmas: dict[str, Any] = {}
         self.conflict_retries = 0
@@ -130,7 +133,12 @@ class BaseSQLEngine:
     def _configure_conn(self, conn):
         jm = "mvcc" if self.journal_mode == "mvcc" else "WAL"
         conn.execute(f"PRAGMA journal_mode='{jm}'" if jm == "mvcc" else f"PRAGMA journal_mode={jm}").fetchall()
-        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute(f"PRAGMA synchronous={self.sync_mode}")
+        if self.cache_mb > 0:
+            try:
+                conn.execute(f"PRAGMA cache_size=-{self.cache_mb * 1024}")
+            except Exception:
+                pass
         try:
             conn.execute("PRAGMA temp_store=MEMORY")
         except Exception:
@@ -290,6 +298,25 @@ class SQLiteEngine(BaseSQLEngine):
     def _connect(self, path: str):
         return sqlite3.connect(path, isolation_level=None, timeout=30.0)
 
+    def load_csv(self, csv_path: str, batch_size: int = 5000):
+        sql = "INSERT INTO events (id, ts, tenant_id, status, amount, tag) VALUES (?, ?, ?, ?, ?, ?)"
+        batch = []
+        with open(csv_path, "r", encoding="utf-8") as f:
+            r = csv.reader(f)
+            next(r)
+            for row in r:
+                batch.append((int(row[0]), int(row[1]), int(row[2]), int(row[3]), int(row[4]), row[5]))
+                if len(batch) >= batch_size:
+                    self.conn.execute("BEGIN")
+                    self.conn.executemany(sql, batch)
+                    self.conn.execute("COMMIT")
+                    batch.clear()
+        if batch:
+            self.conn.execute("BEGIN")
+            self.conn.executemany(sql, batch)
+            self.conn.execute("COMMIT")
+        self.conn.execute("ANALYZE")
+
     def load(self, rows: list[tuple], batch_size: int = 5000):
         sql = "INSERT INTO events (id, ts, tenant_id, status, amount, tag) VALUES (?, ?, ?, ?, ?, ?)"
         for i in range(0, len(rows), batch_size):
@@ -333,12 +360,30 @@ class SQLiteEngine(BaseSQLEngine):
 class TursoEngine(BaseSQLEngine):
     engine_name = "turso"
 
-    def __init__(self, db_path: str, profile: str, journal_mode: str = "wal"):
+    def load_csv(self, csv_path: str, batch_size: int = 5000):
+        sql = "INSERT INTO events (id, ts, tenant_id, status, amount, tag) VALUES (?, ?, ?, ?, ?, ?)"
+        batch = []
+        with open(csv_path, "r", encoding="utf-8") as f:
+            r = csv.reader(f)
+            next(r)
+            for row in r:
+                batch.append((int(row[0]), int(row[1]), int(row[2]), int(row[3]), int(row[4]), row[5]))
+                if len(batch) >= batch_size:
+                    self.conn.execute("BEGIN")
+                    self.conn.executemany(sql, batch)
+                    self.conn.execute("COMMIT")
+                    batch.clear()
+        if batch:
+            self.conn.execute("BEGIN")
+            self.conn.executemany(sql, batch)
+            self.conn.execute("COMMIT")
+
+    def __init__(self, db_path: str, profile: str, journal_mode: str = "wal", cache_mb: int = 0, sync_mode: str = "normal"):
         info = detect_turso()
         if not info["available"]:
             raise RuntimeError(f"Turso unavailable: {info['error']}. Install with: {info['install_hint']}")
         self._turso_info = info
-        super().__init__(db_path, profile, journal_mode)
+        super().__init__(db_path, profile, journal_mode, cache_mb=cache_mb, sync_mode=sync_mode)
 
     def _connect(self, path: str):
         import turso  # type: ignore

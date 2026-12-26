@@ -21,6 +21,8 @@ def main():
     ap.add_argument("--data", default=None, help="Existing data directory (default: <out>/data)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--no-ref-verify", action="store_true")
+    ap.add_argument("--cache-mb", type=int, default=0)
+    ap.add_argument("--sync", choices=["normal", "full"], default="normal")
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -30,7 +32,7 @@ def main():
 
     for run_idx in range(1, args.repeat + 1):
         db_path = os.path.join(args.out, f"sqlite_{args.profile}_r{run_idx}.db")
-        engine = SQLiteEngine(db_path=db_path, profile=args.profile, journal_mode="wal")
+        engine = SQLiteEngine(db_path=db_path, profile=args.profile, journal_mode="wal", cache_mb=args.cache_mb, sync_mode=args.sync)
         res = run_benchmark(
             engine=engine,
             data_dir=data_dir,

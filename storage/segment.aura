@@ -2,6 +2,7 @@
 ; (require "storage/segment" all:)
 
 (export segment-from-columns segment-from-native-handle segment-load-csv-native segment-load-wal-native
+        segment-load-manifest-native segment-load-wal-after-native
         segment-native-handle segment-native-bytes segment-free!
         segment-nrows segment-checksum
         segment-zonemap segment-row-ref segment-scan segment-count segment-agg-status
@@ -97,6 +98,28 @@
     (if (>= i m)
         (reverse acc)
         (loop (+ i 1) (cons (segment-from-native-handle (vector-ref hs i)) acc)))))
+
+(define (segment-load-wal-after-native path chunk-size after-lsn)
+  (define hs (adb-wal-replay-after path chunk-size after-lsn))
+  (define m (vector-length hs))
+  (let loop ((i 0) (acc '()))
+    (if (>= i m)
+        (reverse acc)
+        (loop (+ i 1) (cons (segment-from-native-handle (vector-ref hs i)) acc)))))
+
+(define (segment-load-manifest-native dir-path ncat)
+  (define hs (adb-manifest-load-segs dir-path ncat))
+  (define m (vector-length hs))
+  (let loop ((i 0) (acc '()))
+    (if (>= i m)
+        (reverse acc)
+        (let* ((h (vector-ref hs i))
+               (s (segment-from-native-handle h))
+               (did (adb-seg-disk-id h)))
+          (when (> did 0)
+            (hash-set! s "id" did)
+            (when (> did *seg-id-seq*) (set! *seg-id-seq* did)))
+          (loop (+ i 1) (cons s acc))))))
 
 (define (segment-from-columns cols)
   (define n (hash-ref cols "nrows"))

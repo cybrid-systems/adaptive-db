@@ -42,3 +42,7 @@ python3 bench/turso_baseline.py --profile default-dba --journal mvcc --scale smo
 ```bash
 python3 bench/report.py --in bench/results
 ```
+
+## 落盘段 + LRU 块缓存 2M 公平对标
+
+落盘不可变 `.seg` 列存、固定上限 LRU 块缓存与 WAL checkpoint/冷启动恢复的 2M 行对比（adaptive-db 64MB/8MB、SQLite 与 Turso full-index，NORMAL/FULL）见 [disk_cache_benchmark.md](disk_cache_benchmark.md)。

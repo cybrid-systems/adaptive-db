@@ -79,6 +79,35 @@ enum {
     ADB_ENC_U8      = 4
 };
 
+struct adb_segment;
+typedef struct adb_cache_node {
+    struct adb_segment* seg;
+    int col;
+    size_t bytes;
+    uint32_t pin_count;
+    int in_lru;
+    struct adb_cache_node* prev;
+    struct adb_cache_node* next;
+} adb_cache_node;
+
+typedef struct adb_col_cache {
+    uint32_t magic;
+    pthread_mutex_t mu;
+    size_t budget_bytes;
+    size_t used_bytes;
+    size_t peak_used_bytes;
+    adb_cache_node* head;
+    adb_cache_node* tail;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t evictions;
+    uint64_t evicted_bytes;
+    uint64_t pread_ops;
+    uint64_t pread_bytes;
+    uint64_t flush_segs;
+    uint64_t flush_bytes;
+} adb_col_cache;
+
 typedef struct adb_segment {
     uint32_t magic;
     uint32_t nrows;
@@ -123,7 +152,20 @@ typedef struct adb_segment {
     uint32_t  pk_cap;
     int64_t*  pk_keys;
     uint32_t* pk_vals; /* 1-based row index; 0 = empty */
+
+    /* On-disk immutable columnar segment backing + bounded LRU cache hooks */
+    int               on_disk;
+    int               seg_fd;
+    uint64_t          disk_seg_id;
+    uint64_t          col_off[6];
+    uint32_t          col_len[6];
+    uint32_t          col_crc[6];
+    uint8_t           col_resident[6];
+    adb_col_cache*    cache;
+    adb_cache_node    cache_nodes[6];
 } adb_segment;
+
+static void adb_cache_detach_seg(adb_segment* seg);
 
 static inline int64_t seg_id_at(const adb_segment* s, uint32_t i) {
     if (s->id_enc == ADB_ENC_STRIDE1) return s->id_base + (int64_t)i;
@@ -286,6 +328,9 @@ static int32_t adb_intern_tag(char*** pdict, size_t** plens, uint32_t* plen, uin
 
 static void adb_seg_release_mem(adb_segment* seg) {
     if (!seg || seg->magic != ADB_SEG_MAGIC) return;
+    adb_cache_detach_seg(seg);
+    if (seg->seg_fd >= 0) { close(seg->seg_fd); seg->seg_fd = -1; }
+    seg->on_disk = 0;
     free(seg->ids);         seg->ids = NULL;
     free(seg->tss);         seg->tss = NULL;
     free(seg->tenants);     seg->tenants = NULL;
@@ -314,6 +359,8 @@ static void adb_seg_finalizer(void* ptr) {
     adb_seg_release_mem(seg);
     free(seg);
 }
+
+#include "adb_disk_cache.h"
 
 static void adb_bld_finalizer(void* ptr) {
     adb_builder* b = (adb_builder*)ptr;
@@ -506,14 +553,10 @@ static void adb_seg_compute_meta(adb_segment* seg) {
 }
 
 static size_t adb_seg_bytes(const adb_segment* seg) {
-    size_t n = (size_t)seg->nrows;
     size_t b = sizeof(adb_segment);
-    b += (seg->id_enc == ADB_ENC_STRIDE1) ? 0 : (seg->id_enc == ADB_ENC_DELTA32 ? n * 4 : n * 8);
-    b += (seg->ts_enc == ADB_ENC_STRIDE1) ? 0 : (seg->ts_enc == ADB_ENC_DELTA32 ? n * 4 : n * 8);
-    b += (seg->ten_enc == ADB_ENC_U16) ? n * 2 : n * 4;
-    b += (seg->st_enc == ADB_ENC_U8) ? n * 1 : n * 4;
-    b += (seg->amt_enc == ADB_ENC_U16) ? n * 2 : (seg->amt_enc == ADB_ENC_DELTA32 ? n * 4 : n * 8);
-    b += (seg->tag_enc == ADB_ENC_U8) ? n * 1 : n * 4;
+    for (int c = 0; c < 6; c++) {
+        if (!seg->on_disk || seg->col_resident[c]) b += adb_seg_col_bytes(seg, c);
+    }
     for (uint32_t i = ADB_STD_TAG_COUNT; i < seg->tag_dict_len; i++) {
         b += seg->tag_lens[i] + 1;
     }
@@ -660,6 +703,7 @@ static aura_v prim_seg_builder_finish(const aura_v* args, size_t nargs) {
     adb_segment* seg = (adb_segment*)calloc(1, sizeof(adb_segment));
     if (!seg) return fail("adb: oom");
     seg->magic = ADB_SEG_MAGIC;
+    seg->seg_fd = -1;
     seg->nrows = b->nrows;
     seg->cap = b->cap;
     seg->ids = b->ids;
@@ -703,6 +747,7 @@ static adb_segment* alloc_seg_with_cap(uint32_t cap) {
     adb_segment* seg = (adb_segment*)calloc(1, sizeof(adb_segment));
     if (!seg) return NULL;
     seg->magic = ADB_SEG_MAGIC;
+    seg->seg_fd = -1;
     seg->ids = (int64_t*)malloc(cap * sizeof(int64_t));
     seg->tss = (int64_t*)malloc(cap * sizeof(int64_t));
     seg->tenants = (int32_t*)malloc(cap * sizeof(int32_t));
@@ -867,6 +912,7 @@ static aura_v prim_seg_free(const aura_v* args, size_t nargs) {
 /* --- Row / Column access --- */
 
 static aura_v build_one_row(const adb_segment* seg, uint32_t i) {
+    adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, 0x3Fu);
     aura_v cells[6];
     int32_t tc = seg_tag_at(seg, i);
     cells[0] = g_host->make_int(seg_id_at(seg, i));
@@ -875,6 +921,7 @@ static aura_v build_one_row(const adb_segment* seg, uint32_t i) {
     cells[3] = g_host->make_int(seg_st_at(seg, i));
     cells[4] = g_host->make_int(seg_amt_at(seg, i));
     cells[5] = g_host->make_string(seg->tag_dict[tc], seg->tag_lens[tc]);
+    adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, 0x3Fu);
     return g_host->make_list(cells, 6);
 }
 
@@ -888,8 +935,9 @@ static aura_v materialize_rows(const adb_segment* seg, const uint32_t* idxs, siz
         return g_host->make_list(NULL, 0);
     }
     if (has_make_rows_typed()) {
+        adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, 0x3Fu);
         aura_cell* cells = (aura_cell*)malloc(count * 6 * sizeof(aura_cell));
-        if (!cells) return fail("adb: oom");
+        if (!cells) { adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, 0x3Fu); return fail("adb: oom"); }
         for (size_t k = 0; k < count; k++) {
             uint32_t i = idxs[k];
             int32_t tc = seg_tag_at(seg, i);
@@ -903,6 +951,7 @@ static aura_v materialize_rows(const adb_segment* seg, const uint32_t* idxs, siz
         }
         aura_v rows = g_host->make_rows_typed(cells, count, 6);
         free(cells);
+        adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, 0x3Fu);
         return rows;
     }
     aura_v* row_vs = (aura_v*)malloc(count * sizeof(aura_v));
@@ -1023,6 +1072,7 @@ static inline int64_t seg_find_pk_ordered(const adb_segment* seg, int64_t target
 
 static int ensure_pk_hash(adb_segment* seg) {
     if (seg->pk_cap > 0) return 0;
+    adb_seg_ensure_col(seg, COL_ID);
     uint32_t cap = 16;
     while (cap < seg->nrows * 2) cap <<= 1;
     int64_t* keys = (int64_t*)calloc(cap, sizeof(int64_t));
@@ -1938,30 +1988,49 @@ int64_t adb_c_seg_meta_at(void* sp, int64_t slot) {
 int64_t adb_c_seg_find_pk(void* sp, int64_t target) {
     adb_segment* seg = (adb_segment*)sp;
     if (!seg || seg->magic != ADB_SEG_MAGIC || seg->nrows == 0) return -1;
+    const uint32_t adb_pin_m_ = (1u << COL_ID);
+    const int adb_pin_m_on = seg && ((adb_segment*)(uintptr_t)seg)->on_disk;
+    if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_) != 0) return -1;
     if (seg->id_ordered) {
-        return seg_find_pk_ordered(seg, target);
+        int64_t pk_r = seg_find_pk_ordered(seg, target);
+        if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
+        return pk_r;
     }
-    if (ensure_pk_hash(seg) != 0) return -1;
+    if (ensure_pk_hash(seg) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }
     uint32_t mask = seg->pk_cap - 1;
     uint32_t slot = (uint32_t)hash_i64(target) & mask;
     while (seg->pk_vals[slot] != 0) {
-        if (seg->pk_keys[slot] == target)
-            return (int64_t)(seg->pk_vals[slot] - 1);
+        if (seg->pk_keys[slot] == target) {
+            int64_t pk_hit = (int64_t)(seg->pk_vals[slot] - 1);
+            if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
+            return pk_hit;
+        }
         slot = (slot + 1) & mask;
     }
+    if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
     return -1;
 }
 
 int64_t adb_c_seg_col_i64(void* sp, int64_t col, int64_t idx) {
     adb_segment* seg = (adb_segment*)sp;
     if (!seg || seg->magic != ADB_SEG_MAGIC || idx < 0 || (uint64_t)idx >= seg->nrows) return 0;
-    return col_val_i64(seg, (int)col, (uint32_t)idx);
+    const uint32_t pm = (col >= 0 && col < 6) ? (1u << (unsigned)col) : 0u;
+    const int pon = seg->on_disk;
+    if (adb_seg_pin_ensure_mask(seg, pm) != 0) return 0;
+    int64_t v = col_val_i64(seg, (int)col, (uint32_t)idx);
+    if (pon) adb_seg_unpin_mask(seg, pm);
+    return v;
 }
 
 const char* adb_c_seg_row_tag(void* sp, int64_t idx) {
     adb_segment* seg = (adb_segment*)sp;
     if (!seg || seg->magic != ADB_SEG_MAGIC || idx < 0 || (uint64_t)idx >= seg->nrows) return "";
-    return seg->tag_dict[seg_tag_at(seg, (uint32_t)idx)];
+    const uint32_t pm = 1u << COL_TAG;
+    const int pon = seg->on_disk;
+    if (adb_seg_pin_ensure_mask(seg, pm) != 0) return "";
+    const char* t = seg->tag_dict[seg_tag_at(seg, (uint32_t)idx)];
+    if (pon) adb_seg_unpin_mask(seg, pm);
+    return t;
 }
 
 int64_t adb_c_last_scanned(void) { return g_last_scanned; }
@@ -1985,6 +2054,9 @@ int64_t adb_c_seg_scan_all(void* sp) {
 int64_t adb_c_seg_scan_eq(void* sp, int64_t col, int64_t val_int, const char* s) {
     adb_segment* seg = (adb_segment*)sp;
     if (!seg || seg->magic != ADB_SEG_MAGIC) return 0;
+    const uint32_t adb_pin_m_ = ((col) >= 0 && (col) < 6 ? (1u << (unsigned)(col)) : 0u);
+    const int adb_pin_m_on = seg && ((adb_segment*)(uintptr_t)seg)->on_disk;
+    if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_) != 0) { return 0; }
     uint32_t n = seg->nrows;
     scan_res_reset(n);
     if (col == COL_TAG) {
@@ -1992,79 +2064,93 @@ int64_t adb_c_seg_scan_eq(void* sp, int64_t col, int64_t val_int, const char* s)
         if (tc >= 0) {
 
             for (uint32_t i = 0; i < n; i++) {
-                if (seg_tag_at(seg, i) == tc) { if (scan_res_push(i) != 0) return -1; }
+                if (seg_tag_at(seg, i) == tc) { if (scan_res_push(i) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }}
             }
         }
     } else if (col == COL_TENANT) {
         int32_t v = (int32_t)val_int;
 
         for (uint32_t i = 0; i < n; i++) {
-            if (seg_ten_at(seg, i) == v) { if (scan_res_push(i) != 0) return -1; }
+            if (seg_ten_at(seg, i) == v) { if (scan_res_push(i) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }}
         }
     } else if (col == COL_STATUS) {
         int32_t v = (int32_t)val_int;
 
         for (uint32_t i = 0; i < n; i++) {
-            if (seg_st_at(seg, i) == v) { if (scan_res_push(i) != 0) return -1; }
+            if (seg_st_at(seg, i) == v) { if (scan_res_push(i) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }}
         }
     } else {
         for (uint32_t i = 0; i < n; i++) {
-            if (col_val_i64(seg, (int)col, i) == val_int) { if (scan_res_push(i) != 0) return -1; }
+            if (col_val_i64(seg, (int)col, i) == val_int) { if (scan_res_push(i) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }}
         }
     }
+    if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
     return (int64_t)g_scan_res.count;
 }
 
 int64_t adb_c_seg_scan_range(void* sp, int64_t col, int64_t lo, int64_t hi) {
     adb_segment* seg = (adb_segment*)sp;
     if (!seg || seg->magic != ADB_SEG_MAGIC) return 0;
+    const uint32_t adb_pin_m_ = ((col) >= 0 && (col) < 6 ? (1u << (unsigned)(col)) : 0u);
+    const int adb_pin_m_on = seg && ((adb_segment*)(uintptr_t)seg)->on_disk;
+    if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_) != 0) return 0;
     uint32_t n = seg->nrows;
     if (col == COL_TS && seg->ts_ordered) {
         uint32_t i0 = seg_ts_lower_bound(seg, lo);
         uint32_t i1 = seg_ts_upper_bound(seg, hi);
         scan_res_reset(i1 - i0);
         for (uint32_t i = i0; i < i1; i++) {
-            if (scan_res_push(i) != 0) return -1;
+            if (scan_res_push(i) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }
         }
+        if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
         return (int64_t)g_scan_res.count;
     }
     scan_res_reset(n);
     for (uint32_t i = 0; i < n; i++) {
         int64_t v = col_val_i64(seg, (int)col, i);
-        if (v >= lo && v <= hi) { if (scan_res_push(i) != 0) return -1; }
+        if (v >= lo && v <= hi) { if (scan_res_push(i) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }}
     }
+    if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
     return (int64_t)g_scan_res.count;
 }
 
 int64_t adb_c_seg_scan_ge(void* sp, int64_t col, int64_t lo) {
     adb_segment* seg = (adb_segment*)sp;
     if (!seg || seg->magic != ADB_SEG_MAGIC) return 0;
+    const uint32_t adb_pin_m_ = ((col) >= 0 && (col) < 6 ? (1u << (unsigned)(col)) : 0u);
+    const int adb_pin_m_on = seg && ((adb_segment*)(uintptr_t)seg)->on_disk;
+    if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_) != 0) return 0;
     uint32_t n = seg->nrows;
     uint32_t i0 = (col == COL_TS && seg->ts_ordered) ? seg_ts_lower_bound(seg, lo) : 0;
     scan_res_reset(n - i0);
     if (col == COL_TS && seg->ts_ordered) {
-        for (uint32_t i = i0; i < n; i++) { if (scan_res_push(i) != 0) return -1; }
+        for (uint32_t i = i0; i < n; i++) { if (scan_res_push(i) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }}
     } else {
         for (uint32_t i = i0; i < n; i++) {
-            if (col_val_i64(seg, (int)col, i) >= lo) { if (scan_res_push(i) != 0) return -1; }
+            if (col_val_i64(seg, (int)col, i) >= lo) { if (scan_res_push(i) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }}
         }
     }
+    if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
     return (int64_t)g_scan_res.count;
 }
 
 int64_t adb_c_seg_scan_le(void* sp, int64_t col, int64_t hi) {
     adb_segment* seg = (adb_segment*)sp;
     if (!seg || seg->magic != ADB_SEG_MAGIC) return 0;
+    const uint32_t adb_pin_m_ = ((col) >= 0 && (col) < 6 ? (1u << (unsigned)(col)) : 0u);
+    const int adb_pin_m_on = seg && ((adb_segment*)(uintptr_t)seg)->on_disk;
+    if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_) != 0) return 0;
     uint32_t n = seg->nrows;
     uint32_t i1 = (col == COL_TS && seg->ts_ordered) ? seg_ts_upper_bound(seg, hi) : n;
     scan_res_reset(i1);
     if (col == COL_TS && seg->ts_ordered) {
-        for (uint32_t i = 0; i < i1; i++) { if (scan_res_push(i) != 0) return -1; }
+        for (uint32_t i = 0; i < i1; i++) { if (scan_res_push(i) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }}
     } else {
         for (uint32_t i = 0; i < i1; i++) {
-            if (col_val_i64(seg, (int)col, i) <= hi) { if (scan_res_push(i) != 0) return -1; }
+            if (col_val_i64(seg, (int)col, i) <= hi) { if (scan_res_push(i) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }}
         }
     }
+    if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
     return (int64_t)g_scan_res.count;
 }
 
@@ -2072,6 +2158,9 @@ int64_t adb_c_seg_scan_and2_eq_eq(void* sp, int64_t c1, int64_t v1, const char* 
                                   int64_t c2, int64_t v2, const char* s2) {
     adb_segment* seg = (adb_segment*)sp;
     if (!seg || seg->magic != ADB_SEG_MAGIC) return 0;
+    const uint32_t adb_pin_m_ = ((c1) >= 0 && (c1) < 6 ? (1u << (unsigned)(c1)) : 0u) | ((c2) >= 0 && (c2) < 6 ? (1u << (unsigned)(c2)) : 0u);
+    const int adb_pin_m_on = seg && ((adb_segment*)(uintptr_t)seg)->on_disk;
+    if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_) != 0) { return 0; }
     uint32_t n = seg->nrows;
     scan_res_reset(n);
     if (c1 == COL_TAG) {
@@ -2086,9 +2175,10 @@ int64_t adb_c_seg_scan_and2_eq_eq(void* sp, int64_t c1, int64_t v1, const char* 
     }
     for (uint32_t i = 0; i < n; i++) {
         if (col_val_i64(seg, (int)c1, i) == v1 && col_val_i64(seg, (int)c2, i) == v2) {
-            if (scan_res_push(i) != 0) return -1;
+            if (scan_res_push(i) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }
         }
     }
+    if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
     return (int64_t)g_scan_res.count;
 }
 
@@ -2096,10 +2186,13 @@ int64_t adb_c_seg_scan_and2_eq_range(void* sp, int64_t c1, int64_t v1, const cha
                                      int64_t c2, int64_t lo, int64_t hi) {
     adb_segment* seg = (adb_segment*)sp;
     if (!seg || seg->magic != ADB_SEG_MAGIC) return 0;
+    const uint32_t adb_pin_m_ = ((c1) >= 0 && (c1) < 6 ? (1u << (unsigned)(c1)) : 0u) | ((c2) >= 0 && (c2) < 6 ? (1u << (unsigned)(c2)) : 0u);
+    const int adb_pin_m_on = seg && ((adb_segment*)(uintptr_t)seg)->on_disk;
+    if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_) != 0) { return 0; }
     uint32_t n = seg->nrows;
     if (c1 == COL_TAG) {
         int32_t tc = s1 ? adb_lookup_tag(seg, s1, strlen(s1)) : -1;
-        if (tc < 0) { scan_res_reset(n); return 0; }
+        if (tc < 0) { scan_res_reset(n); return 0;}
         v1 = tc;
     }
     uint32_t i0 = 0, i1 = n;
@@ -2112,22 +2205,23 @@ int64_t adb_c_seg_scan_and2_eq_range(void* sp, int64_t c1, int64_t v1, const cha
         int32_t tv = (int32_t)v1;
 
         for (uint32_t i = i0; i < i1; i++) {
-            if (seg_ten_at(seg, i) == tv) { if (scan_res_push(i) != 0) return -1; }
+            if (seg_ten_at(seg, i) == tv) { if (scan_res_push(i) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }}
         }
     } else if (c1 == COL_TAG && c2 == COL_TS && seg->ts_ordered) {
         int32_t tv = (int32_t)v1;
 
         for (uint32_t i = i0; i < i1; i++) {
-            if (seg_tag_at(seg, i) == tv) { if (scan_res_push(i) != 0) return -1; }
+            if (seg_tag_at(seg, i) == tv) { if (scan_res_push(i) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }}
         }
     } else {
         for (uint32_t i = i0; i < i1; i++) {
             int64_t x2 = col_val_i64(seg, (int)c2, i);
             if (x2 >= lo && x2 <= hi && col_val_i64(seg, (int)c1, i) == v1) {
-                if (scan_res_push(i) != 0) return -1;
+                if (scan_res_push(i) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }
             }
         }
     }
+    if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
     return (int64_t)g_scan_res.count;
 }
 
@@ -2135,6 +2229,9 @@ int64_t adb_c_seg_scan_and2_range_ge(void* sp, int64_t c1, int64_t lo, int64_t h
                                      int64_t c2, int64_t v2) {
     adb_segment* seg = (adb_segment*)sp;
     if (!seg || seg->magic != ADB_SEG_MAGIC) return 0;
+    const uint32_t adb_pin_m_ = ((c1) >= 0 && (c1) < 6 ? (1u << (unsigned)(c1)) : 0u) | ((c2) >= 0 && (c2) < 6 ? (1u << (unsigned)(c2)) : 0u);
+    const int adb_pin_m_on = seg && ((adb_segment*)(uintptr_t)seg)->on_disk;
+    if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_) != 0) return 0;
     uint32_t n = seg->nrows;
     uint32_t i0 = 0, i1 = n;
     if (c1 == COL_TS && seg->ts_ordered) {
@@ -2145,16 +2242,17 @@ int64_t adb_c_seg_scan_and2_range_ge(void* sp, int64_t c1, int64_t lo, int64_t h
     if (c1 == COL_TS && seg->ts_ordered && c2 == COL_AMOUNT) {
 
         for (uint32_t i = i0; i < i1; i++) {
-            if (seg_amt_at(seg, i) >= v2) { if (scan_res_push(i) != 0) return -1; }
+            if (seg_amt_at(seg, i) >= v2) { if (scan_res_push(i) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }}
         }
     } else {
         for (uint32_t i = i0; i < i1; i++) {
             int64_t x1 = col_val_i64(seg, (int)c1, i);
             if (x1 >= lo && x1 <= hi && col_val_i64(seg, (int)c2, i) >= v2) {
-                if (scan_res_push(i) != 0) return -1;
+                if (scan_res_push(i) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }
             }
         }
     }
+    if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
     return (int64_t)g_scan_res.count;
 }
 
@@ -2162,10 +2260,13 @@ int64_t adb_c_seg_scan_and2_eq_ge(void* sp, int64_t c1, int64_t v1, const char* 
                                   int64_t c2, int64_t v2) {
     adb_segment* seg = (adb_segment*)sp;
     if (!seg || seg->magic != ADB_SEG_MAGIC) return 0;
+    const uint32_t adb_pin_m_ = ((c1) >= 0 && (c1) < 6 ? (1u << (unsigned)(c1)) : 0u) | ((c2) >= 0 && (c2) < 6 ? (1u << (unsigned)(c2)) : 0u);
+    const int adb_pin_m_on = seg && ((adb_segment*)(uintptr_t)seg)->on_disk;
+    if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_) != 0) { return 0; }
     uint32_t n = seg->nrows;
     if (c1 == COL_TAG) {
         int32_t tc = s1 ? adb_lookup_tag(seg, s1, strlen(s1)) : -1;
-        if (tc < 0) { scan_res_reset(n); return 0; }
+        if (tc < 0) { scan_res_reset(n); return 0;}
         v1 = tc;
     }
     uint32_t i0 = (c2 == COL_TS && seg->ts_ordered) ? seg_ts_lower_bound(seg, v2) : 0;
@@ -2175,15 +2276,16 @@ int64_t adb_c_seg_scan_and2_eq_ge(void* sp, int64_t c1, int64_t v1, const char* 
 
 
         for (uint32_t i = i0; i < n; i++) {
-            if (seg_st_at(seg, i) == sv && seg_amt_at(seg, i) >= v2) { if (scan_res_push(i) != 0) return -1; }
+            if (seg_st_at(seg, i) == sv && seg_amt_at(seg, i) >= v2) { if (scan_res_push(i) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }}
         }
     } else {
         for (uint32_t i = i0; i < n; i++) {
             if (col_val_i64(seg, (int)c1, i) == v1 && col_val_i64(seg, (int)c2, i) >= v2) {
-                if (scan_res_push(i) != 0) return -1;
+                if (scan_res_push(i) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }
             }
         }
     }
+    if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
     return (int64_t)g_scan_res.count;
 }
 
@@ -2191,11 +2293,13 @@ int64_t adb_c_seg_scan_and4(void* sp, int64_t c1, int64_t v1, int64_t c2, int64_
                             int64_t c3, const char* s3, int64_t c4, int64_t lo4) {
     adb_segment* seg = (adb_segment*)sp;
     if (!seg || seg->magic != ADB_SEG_MAGIC) return 0;
+    uint32_t pin_mask4 = (1u << (unsigned)c1) | (1u << (unsigned)c2) | (1u << (unsigned)c3) | (1u << (unsigned)c4);
+    if (adb_seg_pin_ensure_mask(seg, pin_mask4) != 0) { scan_res_reset(0); return 0; }
     uint32_t n = seg->nrows;
     int64_t v3 = 0;
     if (c3 == COL_TAG) {
         int32_t tc = s3 ? adb_lookup_tag(seg, s3, strlen(s3)) : -1;
-        if (tc < 0) { scan_res_reset(n); return 0; }
+        if (tc < 0) { adb_seg_unpin_mask(seg, pin_mask4); scan_res_reset(n); return 0; }
         v3 = tc;
     } else if (s3) {
         v3 = strtoll(s3, NULL, 10);
@@ -2216,14 +2320,14 @@ int64_t adb_c_seg_scan_and4(void* sp, int64_t c1, int64_t v1, int64_t c2, int64_
                 uint8_t us = (uint8_t)sv, ug = (uint8_t)tcv;
                 for (uint32_t i = i0; i < n; i++) {
                     if (tens[i] == ut && sts[i] == us && tgs[i] == ug) {
-                        if (scan_res_push(i) != 0) return -1;
+                        if (scan_res_push(i) != 0) { adb_seg_unpin_mask(seg, pin_mask4); return -1; }
                     }
                 }
             }
         } else {
             for (uint32_t i = i0; i < n; i++) {
                 if (seg_ten_at(seg, i) == tv && seg_st_at(seg, i) == sv && seg_tag_at(seg, i) == tcv) {
-                    if (scan_res_push(i) != 0) return -1;
+                    if (scan_res_push(i) != 0) { adb_seg_unpin_mask(seg, pin_mask4); return -1; }
                 }
             }
         }
@@ -2233,16 +2337,20 @@ int64_t adb_c_seg_scan_and4(void* sp, int64_t c1, int64_t v1, int64_t c2, int64_
                 col_val_i64(seg, (int)c2, i) == v2 &&
                 col_val_i64(seg, (int)c3, i) == v3 &&
                 col_val_i64(seg, (int)c4, i) >= lo4) {
-                if (scan_res_push(i) != 0) return -1;
+                if (scan_res_push(i) != 0) { adb_seg_unpin_mask(seg, pin_mask4); return -1; }
             }
         }
     }
+    adb_seg_unpin_mask(seg, pin_mask4);
     return (int64_t)g_scan_res.count;
 }
 
 int64_t adb_c_seg_count_eq(void* sp, int64_t col, int64_t val_int, const char* s) {
     adb_segment* seg = (adb_segment*)sp;
     if (!seg || seg->magic != ADB_SEG_MAGIC) return 0;
+    const uint32_t adb_pin_m_ = ((col) >= 0 && (col) < 6 ? (1u << (unsigned)(col)) : 0u);
+    const int adb_pin_m_on = seg && ((adb_segment*)(uintptr_t)seg)->on_disk;
+    if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_) != 0) { return 0; }
     uint32_t n = seg->nrows;
     g_last_scanned = (int64_t)n;
     int64_t cnt = 0;
@@ -2263,17 +2371,22 @@ int64_t adb_c_seg_count_eq(void* sp, int64_t col, int64_t val_int, const char* s
     } else {
         for (uint32_t i = 0; i < n; i++) cnt += (col_val_i64(seg, (int)col, i) == val_int);
     }
+    if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
     return cnt;
 }
 
 int64_t adb_c_seg_count_range(void* sp, int64_t col, int64_t lo, int64_t hi) {
     adb_segment* seg = (adb_segment*)sp;
     if (!seg || seg->magic != ADB_SEG_MAGIC) return 0;
+    const uint32_t adb_pin_m_ = ((col) >= 0 && (col) < 6 ? (1u << (unsigned)(col)) : 0u);
+    const int adb_pin_m_on = seg && ((adb_segment*)(uintptr_t)seg)->on_disk;
+    if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_) != 0) return 0;
     uint32_t n = seg->nrows;
     if (col == COL_TS && seg->ts_ordered) {
         uint32_t i0 = seg_ts_lower_bound(seg, lo);
         uint32_t i1 = seg_ts_upper_bound(seg, hi);
         g_last_scanned = (int64_t)(i1 - i0);
+        if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
         return (int64_t)(i1 - i0);
     }
     g_last_scanned = (int64_t)n;
@@ -2282,6 +2395,7 @@ int64_t adb_c_seg_count_range(void* sp, int64_t col, int64_t lo, int64_t hi) {
         int64_t v = col_val_i64(seg, (int)col, i);
         cnt += (v >= lo && v <= hi);
     }
+    if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
     return cnt;
 }
 
@@ -2289,10 +2403,13 @@ int64_t adb_c_seg_count_and2_eq_range(void* sp, int64_t c1, int64_t v1, const ch
                                       int64_t c2, int64_t lo, int64_t hi) {
     adb_segment* seg = (adb_segment*)sp;
     if (!seg || seg->magic != ADB_SEG_MAGIC) return 0;
+    const uint32_t adb_pin_m_ = ((c1) >= 0 && (c1) < 6 ? (1u << (unsigned)(c1)) : 0u) | ((c2) >= 0 && (c2) < 6 ? (1u << (unsigned)(c2)) : 0u);
+    const int adb_pin_m_on = seg && ((adb_segment*)(uintptr_t)seg)->on_disk;
+    if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_) != 0) { return 0; }
     uint32_t n = seg->nrows;
     if (c1 == COL_TAG) {
         int32_t tc = s1 ? adb_lookup_tag(seg, s1, strlen(s1)) : -1;
-        if (tc < 0) { g_last_scanned = (int64_t)n; return 0; }
+        if (tc < 0) { g_last_scanned = (int64_t)n; return 0;}
         v1 = tc;
     }
     uint32_t i0 = 0, i1 = n;
@@ -2326,6 +2443,7 @@ int64_t adb_c_seg_count_and2_eq_range(void* sp, int64_t c1, int64_t v1, const ch
             cnt += (x2 >= lo && x2 <= hi && col_val_i64(seg, (int)c1, i) == v1);
         }
     }
+    if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
     return cnt;
 }
 
@@ -2338,6 +2456,8 @@ int64_t adb_c_seg_agg_status(void* sp, int64_t ts_lo, int64_t ts_hi,
         memset(g_agg_out, 0, sizeof(g_agg_out));
         return 0;
     }
+    const uint32_t agg_m = (1u << COL_TS) | (1u << COL_AMOUNT) | (1u << COL_STATUS);
+    adb_seg_pin_ensure_mask(seg, agg_m);
     uint32_t n = seg->nrows;
     uint32_t i0 = 0, i1 = n;
     if (seg->ts_ordered) {
@@ -2407,6 +2527,7 @@ int64_t adb_c_seg_agg_status(void* sp, int64_t ts_lo, int64_t ts_hi,
     g_agg_out[1] = sum1;
     g_agg_out[2] = c2;
     g_agg_out[3] = sum2;
+    adb_seg_unpin_mask(seg, agg_m);
     g_agg_out[4] = (int64_t)(i1 - i0);
     return 1;
 }
@@ -2522,6 +2643,9 @@ void adb_c_hidx_free(void* p) {
 void* adb_c_hidx_build(void* sp, int64_t col_in) {
     adb_segment* seg = (adb_segment*)sp;
     if (!seg || seg->magic != ADB_SEG_MAGIC || col_in < 0 || col_in > 5) return NULL;
+    const uint32_t adb_pin_m_ = ((col_in) >= 0 && (col_in) < 6 ? (1u << (unsigned)(col_in)) : 0u);
+    const int adb_pin_m_on = seg && ((adb_segment*)(uintptr_t)seg)->on_disk;
+    if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_) != 0) return NULL;
     int col = (int)col_in;
     uint32_t n = seg->nrows;
 
@@ -2533,6 +2657,7 @@ void* adb_c_hidx_build(void* sp, int64_t col_in) {
 
     if (n == 0) {
         idx->bytes_used = sizeof(adb_hash_index);
+        if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
         return idx;
     }
 
@@ -2543,6 +2668,7 @@ void* adb_c_hidx_build(void* sp, int64_t col_in) {
     uint8_t* used = (uint8_t*)calloc(cap, sizeof(uint8_t));
     if (!keys || !cnts || !used) {
         free(keys); free(cnts); free(used); free(idx);
+        if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
         return NULL;
     }
 
@@ -2557,6 +2683,7 @@ void* adb_c_hidx_build(void* sp, int64_t col_in) {
             if (!nk || !nc || !nu) {
                 free(nk); free(nc); free(nu);
                 free(keys); free(cnts); free(used); free(idx);
+                if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
                 return NULL;
             }
             uint32_t nmask = ncap - 1;
@@ -2593,6 +2720,7 @@ void* adb_c_hidx_build(void* sp, int64_t col_in) {
     if (!offsets || !cursors || (!use_u16 && !postings) || (use_u16 && !postings16)) {
         free(offsets); free(cursors); free(postings); free(postings16);
         free(keys); free(cnts); free(used); free(idx);
+        if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
         return NULL;
     }
 
@@ -2639,6 +2767,7 @@ void* adb_c_hidx_build(void* sp, int64_t col_in) {
     idx->bytes_used = sizeof(adb_hash_index) +
                       (size_t)n * (use_u16 ? sizeof(uint16_t) : sizeof(uint32_t)) +
                       (size_t)cap * (sizeof(int64_t) + sizeof(uint32_t) * 2);
+    if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
     return idx;
 }
 
@@ -2693,19 +2822,24 @@ int64_t adb_c_hidx_lookup_eq_range(void* hp, void* sp, int64_t val_int, const ch
                                    int64_t range_col, int64_t lo, int64_t hi) {
     adb_hash_index* h = (adb_hash_index*)hp;
     adb_segment* seg = (adb_segment*)sp;
+    const uint32_t adb_pin_m_ = ((range_col) >= 0 && (range_col) < 6 ? (1u << (unsigned)(range_col)) : 0u);
+    const int adb_pin_m_on = seg && ((adb_segment*)(uintptr_t)seg)->on_disk;
+    if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_) != 0) { return 0; }
     if (!h || h->magic != ADB_HIDX_MAGIC || !seg || seg->magic != ADB_SEG_MAGIC) {
         scan_res_reset(0);
+        if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
         return 0;
     }
     int64_t key = val_int;
     if (h->col == COL_TAG) {
         int32_t tc = s ? adb_lookup_tag(seg, s, strlen(s)) : -1;
-        if (tc < 0) { scan_res_reset(0); return 0; }
+        if (tc < 0) { scan_res_reset(0); return 0;}
         key = tc;
     }
     uint32_t off = 0, cnt = 0;
     if (!hidx_find_slot(h, key, &off, &cnt)) {
         scan_res_reset(0);
+        if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
         return 0;
     }
 
@@ -2728,8 +2862,9 @@ int64_t adb_c_hidx_lookup_eq_range(void* hp, void* sp, int64_t val_int, const ch
         uint32_t i1 = l;
         scan_res_reset(i1 - i0);
         for (uint32_t k = i0; k < i1; k++) {
-            if (scan_res_push(hidx_post_at(h, off, k)) != 0) return -1;
+            if (scan_res_push(hidx_post_at(h, off, k)) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }
         }
+        if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
         return (int64_t)(i1 - i0);
     }
     scan_res_reset(cnt);
@@ -2737,9 +2872,10 @@ int64_t adb_c_hidx_lookup_eq_range(void* hp, void* sp, int64_t val_int, const ch
         uint32_t ri = hidx_post_at(h, off, k);
         int64_t v = col_val_i64(seg, (int)range_col, ri);
         if (v >= lo && v <= hi) {
-            if (scan_res_push(ri) != 0) return -1;
+            if (scan_res_push(ri) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }
         }
     }
+    if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
     return (int64_t)g_scan_res.count;
 }
 
@@ -2748,19 +2884,24 @@ int64_t adb_c_hidx_count_eq_range(void* hp, void* sp, int64_t val_int, const cha
                                   int64_t range_col, int64_t lo, int64_t hi) {
     adb_hash_index* h = (adb_hash_index*)hp;
     adb_segment* seg = (adb_segment*)sp;
+    const uint32_t adb_pin_m_ = ((range_col) >= 0 && (range_col) < 6 ? (1u << (unsigned)(range_col)) : 0u);
+    const int adb_pin_m_on = seg && ((adb_segment*)(uintptr_t)seg)->on_disk;
+    if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_) != 0) { return 0; }
     if (!h || h->magic != ADB_HIDX_MAGIC || !seg || seg->magic != ADB_SEG_MAGIC) {
         g_last_scanned = 0;
+        if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
         return 0;
     }
     int64_t key = val_int;
     if (h->col == COL_TAG) {
         int32_t tc = s ? adb_lookup_tag(seg, s, strlen(s)) : -1;
-        if (tc < 0) { g_last_scanned = 0; return 0; }
+        if (tc < 0) { g_last_scanned = 0; return 0;}
         key = tc;
     }
     uint32_t off = 0, cnt = 0;
     if (!hidx_find_slot(h, key, &off, &cnt)) {
         g_last_scanned = 0;
+        if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
         return 0;
     }
 
@@ -2781,6 +2922,7 @@ int64_t adb_c_hidx_count_eq_range(void* hp, void* sp, int64_t val_int, const cha
         }
         uint32_t i1 = l;
         g_last_scanned = (int64_t)(i1 - i0);
+        if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
         return (int64_t)(i1 - i0);
     }
     g_last_scanned = (int64_t)cnt;
@@ -2789,6 +2931,7 @@ int64_t adb_c_hidx_count_eq_range(void* hp, void* sp, int64_t val_int, const cha
         int64_t v = col_val_i64(seg, (int)range_col, hidx_post_at(h, off, k));
         out += (v >= lo && v <= hi);
     }
+    if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
     return out;
 }
 
@@ -3036,8 +3179,9 @@ static void* crack_sort_worker_main(void* arg) {
         c->sort_next = NULL;
         pthread_mutex_unlock(&g_sort_mu);
 
-        const adb_segment* seg = (const adb_segment*)c->sort_seg;
+        adb_segment* seg = (adb_segment*)(uintptr_t)c->sort_seg;
         uint32_t n = c->nrows;
+        uint32_t sort_mask = (1u << COL_AMOUNT) | (c->st_by_perm ? (1u << COL_STATUS) : 0u);
         uint32_t* perm = (uint32_t*)malloc((size_t)(n ? n : 1) * sizeof(uint32_t));
         uint8_t* st = NULL;
         if (c->st_by_perm) st = (uint8_t*)malloc(n ? n : 1);
@@ -3070,6 +3214,7 @@ static void* crack_sort_worker_main(void* arg) {
             free(st);
             __atomic_store_n(&c->sort_state, 0, __ATOMIC_RELEASE);
         }
+        adb_seg_unpin_mask(seg, sort_mask);
     }
     return NULL;
 }
@@ -3080,6 +3225,13 @@ static void crack_enqueue_sort(adb_crack_index* c, const adb_segment* seg) {
     if (!__atomic_compare_exchange_n(&c->sort_state, &expected, 1, 0,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         return;
+    }
+    {
+        uint32_t sort_mask = (1u << COL_AMOUNT) | (c->st_by_perm ? (1u << COL_STATUS) : 0u);
+        if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, sort_mask) != 0) {
+            __atomic_store_n(&c->sort_state, 0, __ATOMIC_RELEASE);
+            return;
+        }
     }
     c->sort_seg = seg;
     pthread_mutex_lock(&g_sort_mu);
@@ -3148,25 +3300,28 @@ static void crack_try_publish_sort(adb_crack_index* c) {
 void* adb_c_crack_new(void* sp, int64_t col_in) {
     adb_segment* seg = (adb_segment*)sp;
     if (!seg || seg->magic != ADB_SEG_MAGIC || col_in < 0 || col_in > 5) return NULL;
+    const uint32_t adb_pin_m_ = ((col_in) >= 0 && (col_in) < 6 ? (1u << (unsigned)(col_in)) : 0u) | (col_in == COL_AMOUNT ? (1u << COL_STATUS) : 0u);
+    const int adb_pin_m_on = seg && ((adb_segment*)(uintptr_t)seg)->on_disk;
+    if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_) != 0) return NULL;
     uint32_t n = seg->nrows;
     adb_crack_index* c = (adb_crack_index*)calloc(1, sizeof(adb_crack_index));
-    if (!c) return NULL;
+    if (!c) { if (adb_pin_m_on) adb_seg_unpin_mask(seg, adb_pin_m_); return NULL; }
     c->magic = ADB_CRACK_MAGIC;
     c->col = (int)col_in;
     c->nrows = n;
     c->use_u16 = (n <= 65536u);
     if (c->use_u16) {
         c->perm16 = (uint16_t*)malloc((n > 0 ? n : 1) * sizeof(uint16_t));
-        if (!c->perm16) { free(c); return NULL; }
+        if (!c->perm16) { free(c); if (adb_pin_m_on) adb_seg_unpin_mask(seg, adb_pin_m_); return NULL;}
         for (uint32_t i = 0; i < n; i++) c->perm16[i] = (uint16_t)i;
     } else {
         c->perm = (uint32_t*)malloc((n > 0 ? n : 1) * sizeof(uint32_t));
-        if (!c->perm) { free(c); return NULL; }
+        if (!c->perm) { free(c); if (adb_pin_m_on) adb_seg_unpin_mask(seg, adb_pin_m_); return NULL;}
         for (uint32_t i = 0; i < n; i++) c->perm[i] = i;
     }
     c->bcap = 16;
     c->bounds = (adb_crack_bound*)malloc(c->bcap * sizeof(adb_crack_bound));
-    if (!c->bounds) { free(c->perm); free(c->perm16); free(c); return NULL; }
+    if (!c->bounds) { free(c->perm); free(c->perm16); free(c); if (adb_pin_m_on) adb_seg_unpin_mask(seg, adb_pin_m_); return NULL;}
     c->nbounds = 0;
     c->bytes_used = sizeof(adb_crack_index) + (size_t)n * sizeof(uint32_t) +
                     (size_t)c->bcap * sizeof(adb_crack_bound);
@@ -3195,6 +3350,7 @@ void* adb_c_crack_new(void* sp, int64_t col_in) {
     c->sort_state = 0;
     c->sort_seg = NULL;
     c->sort_next = NULL;
+    if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
     return c;
 }
 
@@ -3211,6 +3367,10 @@ int64_t adb_c_crack_bounds_count(void* p) {
 static uint32_t crack_ensure_bound(adb_crack_index* c, const adb_segment* seg,
                                    int64_t pivot, uint32_t* out_scanned) {
     crack_try_publish_sort(c);
+    adb_segment* pseg = (adb_segment*)(uintptr_t)seg;
+    const uint32_t pm = (c->col >= 0 && c->col < 6) ? (1u << (unsigned)c->col) : 0u;
+    const int pon = pseg && pseg->on_disk;
+    adb_seg_pin_ensure_mask(pseg, pm);
     /* Binary search existing bounds */
     uint32_t l = 0, r = c->nbounds;
     while (l < r) {
@@ -3220,7 +3380,7 @@ static uint32_t crack_ensure_bound(adb_crack_index* c, const adb_segment* seg,
     }
     if (l < c->nbounds && c->bounds[l].val == pivot) {
         *out_scanned = 0;
-        return c->bounds[l].pos;
+        { uint32_t crack_ret_ = c->bounds[l].pos; if (pon) adb_seg_unpin_mask(pseg, pm); return crack_ret_; }
     }
     uint32_t lo_p = (l == 0) ? 0 : c->bounds[l - 1].pos;
     uint32_t hi_p = (l < c->nbounds) ? c->bounds[l].pos : c->nrows;
@@ -3241,10 +3401,52 @@ static uint32_t crack_ensure_bound(adb_crack_index* c, const adb_segment* seg,
                 if (mr < b) b = mr;
             }
         }
-        while (a < b) {
-            uint32_t m = a + ((b - a) >> 1);
-            if (seg_amt_at(seg, crack_perm_at(c, m)) < pivot) a = m + 1;
-            else b = m;
+        if (c->use_u16 && seg->amt_enc == ADB_ENC_U16) {
+            const uint16_t* p16 = c->perm16;
+            const uint16_t* amts = seg->amounts_u16;
+            int64_t base = seg->amt_base;
+            if (pivot <= base) { b = a; }
+            else if (pivot > base + 65535) { a = b; }
+            else {
+                uint16_t thr = (uint16_t)(pivot - base);
+                while (a < b) { uint32_t m = a + ((b - a) >> 1); if (amts[p16[m]] < thr) a = m + 1; else b = m; }
+            }
+        } else if (c->use_u16 && seg->amt_enc == ADB_ENC_DELTA32) {
+            const uint16_t* p16 = c->perm16;
+            const uint32_t* amts = seg->amounts_u32;
+            int64_t base = seg->amt_base;
+            if (pivot <= base) { b = a; }
+            else if (pivot > base + (int64_t)UINT32_MAX) { a = b; }
+            else {
+                uint32_t thr = (uint32_t)(pivot - base);
+                while (a < b) { uint32_t m = a + ((b - a) >> 1); if (amts[p16[m]] < thr) a = m + 1; else b = m; }
+            }
+        } else if (!c->use_u16 && seg->amt_enc == ADB_ENC_U16) {
+            const uint32_t* perm = c->perm;
+            const uint16_t* amts = seg->amounts_u16;
+            int64_t base = seg->amt_base;
+            if (pivot <= base) { b = a; }
+            else if (pivot > base + 65535) { a = b; }
+            else {
+                uint16_t thr = (uint16_t)(pivot - base);
+                while (a < b) { uint32_t m = a + ((b - a) >> 1); if (amts[perm[m]] < thr) a = m + 1; else b = m; }
+            }
+        } else if (!c->use_u16 && seg->amt_enc == ADB_ENC_DELTA32) {
+            const uint32_t* perm = c->perm;
+            const uint32_t* amts = seg->amounts_u32;
+            int64_t base = seg->amt_base;
+            if (pivot <= base) { b = a; }
+            else if (pivot > base + (int64_t)UINT32_MAX) { a = b; }
+            else {
+                uint32_t thr = (uint32_t)(pivot - base);
+                while (a < b) { uint32_t m = a + ((b - a) >> 1); if (amts[perm[m]] < thr) a = m + 1; else b = m; }
+            }
+        } else {
+            while (a < b) {
+                uint32_t m = a + ((b - a) >> 1);
+                if (seg_amt_at(seg, crack_perm_at(c, m)) < pivot) a = m + 1;
+                else b = m;
+            }
         }
         *out_scanned = 0;
         if (c->nbounds >= c->bcap) {
@@ -3264,7 +3466,7 @@ static uint32_t crack_ensure_bound(adb_crack_index* c, const adb_segment* seg,
             c->bounds[l].pos = a;
             c->nbounds++;
         }
-        return a;
+        { uint32_t crack_ret_ = a; if (pon) adb_seg_unpin_mask(pseg, pm); return crack_ret_; }
     }
     *out_scanned = hi_p - lo_p;
 
@@ -3274,13 +3476,39 @@ static uint32_t crack_ensure_bound(adb_crack_index* c, const adb_segment* seg,
     if (c->use_u16) {
         uint16_t* p16 = c->perm16;
         if (col == COL_AMOUNT) {
-            while (i < j) {
-                while (i < j && seg_amt_at(seg, p16[i]) < pivot) i++;
-                while (i < j && seg_amt_at(seg, p16[j - 1]) >= pivot) j--;
-                if (i < j) {
-                    uint16_t t = p16[i]; p16[i] = p16[j - 1]; p16[j - 1] = t;
-                    if (c->st_by_perm) { uint8_t u = c->st_by_perm[i]; c->st_by_perm[i] = c->st_by_perm[j - 1]; c->st_by_perm[j - 1] = u; }
-                    i++; j--;
+            if (seg->amt_enc == ADB_ENC_U16 && pivot > seg->amt_base && pivot <= seg->amt_base + 65535) {
+                const uint16_t* amts = seg->amounts_u16;
+                uint16_t thr = (uint16_t)(pivot - seg->amt_base);
+                while (i < j) {
+                    while (i < j && amts[p16[i]] < thr) i++;
+                    while (i < j && amts[p16[j - 1]] >= thr) j--;
+                    if (i < j) {
+                        uint16_t t = p16[i]; p16[i] = p16[j - 1]; p16[j - 1] = t;
+                        if (c->st_by_perm) { uint8_t u = c->st_by_perm[i]; c->st_by_perm[i] = c->st_by_perm[j - 1]; c->st_by_perm[j - 1] = u; }
+                        i++; j--;
+                    }
+                }
+            } else if (seg->amt_enc == ADB_ENC_DELTA32 && pivot > seg->amt_base && pivot <= seg->amt_base + (int64_t)UINT32_MAX) {
+                const uint32_t* amts = seg->amounts_u32;
+                uint32_t thr = (uint32_t)(pivot - seg->amt_base);
+                while (i < j) {
+                    while (i < j && amts[p16[i]] < thr) i++;
+                    while (i < j && amts[p16[j - 1]] >= thr) j--;
+                    if (i < j) {
+                        uint16_t t = p16[i]; p16[i] = p16[j - 1]; p16[j - 1] = t;
+                        if (c->st_by_perm) { uint8_t u = c->st_by_perm[i]; c->st_by_perm[i] = c->st_by_perm[j - 1]; c->st_by_perm[j - 1] = u; }
+                        i++; j--;
+                    }
+                }
+            } else {
+                while (i < j) {
+                    while (i < j && seg_amt_at(seg, p16[i]) < pivot) i++;
+                    while (i < j && seg_amt_at(seg, p16[j - 1]) >= pivot) j--;
+                    if (i < j) {
+                        uint16_t t = p16[i]; p16[i] = p16[j - 1]; p16[j - 1] = t;
+                        if (c->st_by_perm) { uint8_t u = c->st_by_perm[i]; c->st_by_perm[i] = c->st_by_perm[j - 1]; c->st_by_perm[j - 1] = u; }
+                        i++; j--;
+                    }
                 }
             }
         } else if (col == COL_TS) {
@@ -3342,7 +3570,7 @@ static uint32_t crack_ensure_bound(adb_crack_index* c, const adb_segment* seg,
         c->bounds[l].pos = pos;
         c->nbounds++;
     }
-    return pos;
+    { uint32_t crack_ret_ = pos; if (pon) adb_seg_unpin_mask(pseg, pm); return crack_ret_; }
 }
 
 static int64_t crack_emit_slice(const adb_crack_index* c, uint32_t p1, uint32_t p2, uint32_t extra_scanned) {
@@ -3432,6 +3660,9 @@ void adb_c_ord_free(void* p) {
 void* adb_c_ord_build(void* sp, int64_t col_in) {
     adb_segment* seg = (adb_segment*)sp;
     if (!seg || seg->magic != ADB_SEG_MAGIC || col_in < 0 || col_in > 5) return NULL;
+    const uint32_t adb_pin_m_ = ((col_in) >= 0 && (col_in) < 6 ? (1u << (unsigned)(col_in)) : 0u);
+    const int adb_pin_m_on = seg && ((adb_segment*)(uintptr_t)seg)->on_disk;
+    if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_) != 0) return NULL;
     uint32_t n = seg->nrows;
     adb_ord_index* o = (adb_ord_index*)calloc(1, sizeof(adb_ord_index));
     if (!o) return NULL;
@@ -3439,7 +3670,7 @@ void* adb_c_ord_build(void* sp, int64_t col_in) {
     o->col = (int)col_in;
     o->nrows = n;
     o->perm = (uint32_t*)malloc((n > 0 ? n : 1) * sizeof(uint32_t));
-    if (!o->perm) { free(o); return NULL; }
+    if (!o->perm) { free(o); return NULL;}
     for (uint32_t i = 0; i < n; i++) o->perm[i] = i;
     if (n > 1) {
         g_ord_ctx.seg = seg;
@@ -3447,6 +3678,7 @@ void* adb_c_ord_build(void* sp, int64_t col_in) {
         qsort(o->perm, n, sizeof(uint32_t), cmp_ord_idx);
     }
     o->bytes_used = sizeof(adb_ord_index) + (size_t)n * sizeof(uint32_t);
+    if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
     return o;
 }
 
@@ -3464,6 +3696,9 @@ int64_t adb_c_ord_range(void* op, void* sp, int64_t lo, int64_t hi) {
     uint32_t n = o->nrows;
     const uint32_t* perm = o->perm;
     int col = o->col;
+    const uint32_t pm = (col >= 0 && col < 6) ? (1u << (unsigned)col) : 0u;
+    const int pon = seg->on_disk;
+    if (adb_seg_pin_ensure_mask(seg, pm) != 0) { scan_res_reset(0); return 0; }
     uint32_t l = 0, r = n;
     while (l < r) {
         uint32_t m = l + ((r - l) >> 1);
@@ -3480,19 +3715,19 @@ int64_t adb_c_ord_range(void* op, void* sp, int64_t lo, int64_t hi) {
     uint32_t i1 = l;
     uint32_t cnt = i1 - i0;
     scan_res_reset(cnt);
-    if (cnt == 0) return 0;
+    if (cnt == 0) { int64_t ord_ret_ = 0; if (pon) adb_seg_unpin_mask(seg, pm); return ord_ret_; }
     if (cnt > g_scan_res.cap) {
         uint32_t ncap = g_scan_res.cap ? g_scan_res.cap : 1024;
         while (ncap < cnt) ncap *= 2;
         uint32_t* nd = (uint32_t*)realloc(g_scan_res.idxs, ncap * sizeof(uint32_t));
-        if (!nd) return -1;
+        if (!nd) { int64_t ord_ret_ = -1; if (pon) adb_seg_unpin_mask(seg, pm); return ord_ret_; }
         g_scan_res.idxs = nd;
         g_scan_res.cap = ncap;
     }
     memcpy(g_scan_res.idxs, perm + i0, cnt * sizeof(uint32_t));
     g_scan_res.count = cnt;
     if (cnt > 1) qsort(g_scan_res.idxs, cnt, sizeof(uint32_t), cmp_u32);
-    return (int64_t)cnt;
+    { int64_t ord_ret_ = (int64_t)cnt; if (pon) adb_seg_unpin_mask(seg, pm); return ord_ret_; }
 }
 
 
@@ -3502,18 +3737,21 @@ int64_t adb_c_hidx_filter_eq_eq(void* hp, void* sp, int64_t v1, const char* s1,
                                 int64_t c2, int64_t v2, const char* s2) {
     adb_hash_index* h = (adb_hash_index*)hp;
     adb_segment* seg = (adb_segment*)sp;
+    const uint32_t adb_pin_m_ = ((c2) >= 0 && (c2) < 6 ? (1u << (unsigned)(c2)) : 0u);
+    const int adb_pin_m_on = seg && ((adb_segment*)(uintptr_t)seg)->on_disk;
+    if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_) != 0) { return 0; }
     if (!h || h->magic != ADB_HIDX_MAGIC || !seg || seg->magic != ADB_SEG_MAGIC) {
         scan_res_reset(0); return 0;
     }
     int64_t k1 = v1;
     if (h->col == COL_TAG) {
         int32_t tc = s1 ? adb_lookup_tag(seg, s1, strlen(s1)) : -1;
-        if (tc < 0) { scan_res_reset(0); return 0; }
+        if (tc < 0) { scan_res_reset(0); return 0;}
         k1 = tc;
     }
     if (c2 == COL_TAG) {
         int32_t tc = s2 ? adb_lookup_tag(seg, s2, strlen(s2)) : -1;
-        if (tc < 0) { scan_res_reset(0); return 0; }
+        if (tc < 0) { scan_res_reset(0); return 0;}
         v2 = tc;
     }
     uint32_t off = 0, cnt = 0;
@@ -3527,28 +3765,29 @@ int64_t adb_c_hidx_filter_eq_eq(void* hp, void* sp, int64_t v1, const char* s1,
 
         for (uint32_t k = 0; k < cnt; k++) {
             uint32_t ri = hidx_post_at(h, off, k);
-            if (seg_st_at(seg, ri) == sv) { if (scan_res_push(ri) != 0) return -1; }
+            if (seg_st_at(seg, ri) == sv) { if (scan_res_push(ri) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }}
         }
     } else if (c2 == COL_TENANT) {
         int32_t tv = (int32_t)v2;
 
         for (uint32_t k = 0; k < cnt; k++) {
             uint32_t ri = hidx_post_at(h, off, k);
-            if (seg_ten_at(seg, ri) == tv) { if (scan_res_push(ri) != 0) return -1; }
+            if (seg_ten_at(seg, ri) == tv) { if (scan_res_push(ri) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }}
         }
     } else if (c2 == COL_TAG) {
         int32_t tcv = (int32_t)v2;
 
         for (uint32_t k = 0; k < cnt; k++) {
             uint32_t ri = hidx_post_at(h, off, k);
-            if (seg_tag_at(seg, ri) == tcv) { if (scan_res_push(ri) != 0) return -1; }
+            if (seg_tag_at(seg, ri) == tcv) { if (scan_res_push(ri) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }}
         }
     } else {
         for (uint32_t k = 0; k < cnt; k++) {
             uint32_t ri = hidx_post_at(h, off, k);
-            if (col_val_i64(seg, (int)c2, ri) == v2) { if (scan_res_push(ri) != 0) return -1; }
+            if (col_val_i64(seg, (int)c2, ri) == v2) { if (scan_res_push(ri) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }}
         }
     }
+    if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
     return (int64_t)g_scan_res.count;
 }
 
@@ -3556,13 +3795,16 @@ int64_t adb_c_hidx_filter_eq_ge(void* hp, void* sp, int64_t v1, const char* s1,
                                 int64_t c2, int64_t lo2) {
     adb_hash_index* h = (adb_hash_index*)hp;
     adb_segment* seg = (adb_segment*)sp;
+    const uint32_t adb_pin_m_ = ((c2) >= 0 && (c2) < 6 ? (1u << (unsigned)(c2)) : 0u);
+    const int adb_pin_m_on = seg && ((adb_segment*)(uintptr_t)seg)->on_disk;
+    if (adb_seg_pin_ensure_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_) != 0) { return 0; }
     if (!h || h->magic != ADB_HIDX_MAGIC || !seg || seg->magic != ADB_SEG_MAGIC) {
         scan_res_reset(0); return 0;
     }
     int64_t k1 = v1;
     if (h->col == COL_TAG) {
         int32_t tc = s1 ? adb_lookup_tag(seg, s1, strlen(s1)) : -1;
-        if (tc < 0) { scan_res_reset(0); return 0; }
+        if (tc < 0) { scan_res_reset(0); return 0;}
         k1 = tc;
     }
     uint32_t off = 0, cnt = 0;
@@ -3582,8 +3824,9 @@ int64_t adb_c_hidx_filter_eq_ge(void* hp, void* sp, int64_t v1, const char* s1,
         i0 = l;
         scan_res_reset(cnt - i0);
         for (uint32_t k = i0; k < cnt; k++) {
-            if (scan_res_push(hidx_post_at(h, off, k)) != 0) return -1;
+            if (scan_res_push(hidx_post_at(h, off, k)) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }
         }
+        if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
         return (int64_t)g_scan_res.count;
     }
     scan_res_reset(cnt);
@@ -3591,14 +3834,15 @@ int64_t adb_c_hidx_filter_eq_ge(void* hp, void* sp, int64_t v1, const char* s1,
 
         for (uint32_t k = 0; k < cnt; k++) {
             uint32_t ri = hidx_post_at(h, off, k);
-            if (seg_amt_at(seg, ri) >= lo2) { if (scan_res_push(ri) != 0) return -1; }
+            if (seg_amt_at(seg, ri) >= lo2) { if (scan_res_push(ri) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }}
         }
     } else {
         for (uint32_t k = 0; k < cnt; k++) {
             uint32_t ri = hidx_post_at(h, off, k);
-            if (col_val_i64(seg, (int)c2, ri) >= lo2) { if (scan_res_push(ri) != 0) return -1; }
+            if (col_val_i64(seg, (int)c2, ri) >= lo2) { if (scan_res_push(ri) != 0) { if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_); return -1; }}
         }
     }
+    if (adb_pin_m_on) adb_seg_unpin_mask((adb_segment*)(uintptr_t)seg, adb_pin_m_);
     return (int64_t)g_scan_res.count;
 }
 
@@ -3612,10 +3856,18 @@ int64_t adb_c_hidx_filter_and4(void* hp, void* sp,
     if (!h || h->magic != ADB_HIDX_MAGIC || !seg || seg->magic != ADB_SEG_MAGIC) {
         scan_res_reset(0); return 0;
     }
+    uint32_t pin_mask = 0;
+    if (c1 >= 0 && c1 < 6) pin_mask |= (1u << (unsigned)c1);
+    if (c2 >= 0 && c2 < 6) pin_mask |= (1u << (unsigned)c2);
+    if (c3 >= 0 && c3 < 6) pin_mask |= (1u << (unsigned)c3);
+    if (c4 >= 0 && c4 < 6) pin_mask |= (1u << (unsigned)c4);
+    if (adb_seg_pin_ensure_mask(seg, pin_mask) != 0) {
+        scan_res_reset(0); return 0;
+    }
     int64_t v3 = 0;
     if (c3 == COL_TAG) {
         int32_t tc = s3 ? adb_lookup_tag(seg, s3, strlen(s3)) : -1;
-        if (tc < 0) { scan_res_reset(0); return 0; }
+        if (tc < 0) { adb_seg_unpin_mask(seg, pin_mask); scan_res_reset(0); return 0; }
         v3 = tc;
     } else if (s3) {
         v3 = strtoll(s3, NULL, 10);
@@ -3623,7 +3875,7 @@ int64_t adb_c_hidx_filter_and4(void* hp, void* sp,
     int64_t key = (h->col == c1) ? v1 : (h->col == c2) ? v2 : (h->col == c3) ? v3 : v1;
     uint32_t off = 0, cnt = 0;
     if (!hidx_find_slot(h, key, &off, &cnt)) {
-        scan_res_reset(0); return 0;
+        adb_seg_unpin_mask(seg, pin_mask); scan_res_reset(0); return 0;
     }
 
     uint32_t i0 = 0;
@@ -3646,7 +3898,7 @@ int64_t adb_c_hidx_filter_and4(void* hp, void* sp,
         for (uint32_t k = i0; k < cnt; k++) {
             uint32_t ri = hidx_post_at(h, off, k);
             if (seg_ten_at(seg, ri) == tv && seg_st_at(seg, ri) == sv && seg_tag_at(seg, ri) == tcv) {
-                if (scan_res_push(ri) != 0) return -1;
+                if (scan_res_push(ri) != 0) { adb_seg_unpin_mask(seg, pin_mask); return -1; }
             }
         }
     } else {
@@ -3656,10 +3908,11 @@ int64_t adb_c_hidx_filter_and4(void* hp, void* sp,
                 col_val_i64(seg, (int)c2, ri) == v2 &&
                 col_val_i64(seg, (int)c3, ri) == v3 &&
                 col_val_i64(seg, (int)c4, ri) >= lo4) {
-                if (scan_res_push(ri) != 0) return -1;
+                if (scan_res_push(ri) != 0) { adb_seg_unpin_mask(seg, pin_mask); return -1; }
             }
         }
     }
+    adb_seg_unpin_mask(seg, pin_mask);
     return (int64_t)g_scan_res.count;
 }
 
@@ -3717,10 +3970,13 @@ const char* adb_c_res_format_tsv(void* sp, int64_t mode) {
     if (!seg || seg->magic != ADB_SEG_MAGIC || g_scan_res.count == 0) return "";
     size_t est = (size_t)g_scan_res.count * 96 + 64;
     if (fmt_reserve(est) != 0) return "";
+    const uint32_t pm = (mode == 0) ? 0x3Fu : (mode == 1 ? ((1u << COL_ID) | (1u << COL_TS) | (1u << COL_AMOUNT)) : (1u << COL_ID));
+    const int pon = seg->on_disk;
+    if (adb_seg_pin_ensure_mask(seg, pm) != 0) return "";
     size_t pos = 0;
     for (uint32_t k = 0; k < g_scan_res.count; k++) {
         uint32_t ri = g_scan_res.idxs[k];
-        if (fmt_reserve(pos + 160) != 0) return "";
+        if (fmt_reserve(pos + 160) != 0) { if (pon) adb_seg_unpin_mask(seg, pm); return ""; }
         int n = 0;
         if (mode == 0) {
             int32_t tc = seg_tag_at(seg, ri);
@@ -3739,6 +3995,7 @@ const char* adb_c_res_format_tsv(void* sp, int64_t mode) {
         if (n > 0) pos += (size_t)n;
     }
     g_fmt_buf[pos] = '\0';
+    if (pon) adb_seg_unpin_mask(seg, pm);
     return g_fmt_buf;
 }
 
@@ -3909,6 +4166,7 @@ typedef struct adb_catalog {
     uint32_t       cap;
     adb_segment*   delta;
     void*          wal;
+    adb_col_cache* cache;
     int64_t        last_stats[6]; /* 0:row_cnt, 1:zm_ex, 2:idx_hits, 3:unidx, 4:rows_sc, 5:hot_sid */
     int64_t        cum_stats[6];  /* cumulative since last sync to Aura */
     int64_t        win_size;
@@ -3975,6 +4233,8 @@ static char* cat_put_i64(char* p, int64_t v) {
 }
 
 static void cat_buf_append_res(adb_segment* seg, int64_t mode) {
+    uint32_t m = (mode == 2) ? (1u << COL_ID) : (mode == 1 ? ((1u << COL_ID) | (1u << COL_TS) | (1u << COL_AMOUNT)) : 0x3Fu);
+    if (g_scan_res.count > 0) adb_seg_pin_ensure_mask(seg, m);
     for (uint32_t k = 0; k < g_scan_res.count; k++) {
         uint32_t ri = g_scan_res.idxs[k];
         if (cat_buf_reserve(g_cat_pos + 160) != 0) return;
@@ -4000,6 +4260,7 @@ static void cat_buf_append_res(adb_segment* seg, int64_t mode) {
         }
         g_cat_pos = (size_t)(p - g_cat_buf);
     }
+    if (g_scan_res.count > 0) adb_seg_unpin_mask(seg, m);
     if (g_cat_buf) g_cat_buf[g_cat_pos] = '\0';
 }
 
@@ -4014,6 +4275,14 @@ void adb_c_cat_free(void* cp) {
     adb_catalog* c = (adb_catalog*)cp;
     if (!c) return;
     if (c->magic == ADB_CAT_MAGIC) {
+        if (c->cache) {
+            for (uint32_t i = 0; i < c->len; i++) {
+                if (c->entries[i].seg) adb_cache_detach_seg(c->entries[i].seg);
+            }
+            pthread_mutex_destroy(&c->cache->mu);
+            free(c->cache);
+            c->cache = NULL;
+        }
         free(c->entries);
         c->entries = NULL;
         c->len = 0; c->cap = 0;
@@ -4235,20 +4504,22 @@ int64_t adb_c_cat_agg_status(void* cp, int64_t ts_lo, int64_t ts_hi, int64_t amt
         }
         c->last_stats[5] = c->entries[i].seg_id;
         if (c->entries[i].crack[COL_AMOUNT]) {
+            const uint32_t q3_mask = (1u << COL_TS) | (1u << COL_AMOUNT) | (1u << COL_STATUS);
+            adb_seg_pin_ensure_mask(seg, q3_mask);
             adb_crack_index* ck = c->entries[i].crack[COL_AMOUNT];
             uint32_t sc1 = 0;
             uint32_t p1 = crack_ensure_bound(ck, seg, amt_lo, &sc1);
-            if (ck->use_u16 && seg->st_enc == ADB_ENC_U8 && seg->amt_enc == ADB_ENC_DELTA32 &&
-                s1 >= 0 && s1 <= 255 && s2 >= 0 && s2 <= 255) {
-                const uint16_t* p16 = ck->perm16;
+            int u8_st = (seg->st_enc == ADB_ENC_U8 && s1 >= 0 && s1 <= 255 && s2 >= 0 && s2 <= 255);
+            if (u8_st && seg->ts_enc == ADB_ENC_STRIDE1) {
                 const uint8_t* sts = seg->statuses_u8;
-                const uint32_t* amts = seg->amounts_u32;
                 int64_t abase = seg->amt_base;
+                int64_t tbase = seg->ts_base;
+                uint32_t rlo = (ts_lo <= tbase) ? 0u : ((uint64_t)(ts_lo - tbase) > seg->nrows ? seg->nrows : (uint32_t)(ts_lo - tbase));
+                uint32_t rhi = (ts_hi < tbase) ? 0u : ((uint64_t)(ts_hi - tbase) + 1 >= seg->nrows ? seg->nrows : (uint32_t)(ts_hi - tbase) + 1);
                 uint8_t u1 = (uint8_t)s1, u2 = (uint8_t)s2;
-                if (seg->ts_enc == ADB_ENC_STRIDE1) {
-                    int64_t tbase = seg->ts_base;
-                    uint32_t rlo = (ts_lo <= tbase) ? 0u : ((uint64_t)(ts_lo - tbase) > seg->nrows ? seg->nrows : (uint32_t)(ts_lo - tbase));
-                    uint32_t rhi = (ts_hi < tbase) ? 0u : ((uint64_t)(ts_hi - tbase) + 1 >= seg->nrows ? seg->nrows : (uint32_t)(ts_hi - tbase) + 1);
+                if (ck->use_u16 && seg->amt_enc == ADB_ENC_U16) {
+                    const uint16_t* p16 = ck->perm16;
+                    const uint16_t* amts = seg->amounts_u16;
                     for (uint32_t j = p1; j < ck->nrows; j++) {
                         uint32_t r = p16[j];
                         if (r >= rlo && r < rhi) {
@@ -4257,14 +4528,46 @@ int64_t adb_c_cat_agg_status(void* cp, int64_t ts_lo, int64_t ts_hi, int64_t amt
                             else if (st == u2) { tc2++; tsum2 += abase + (int64_t)amts[r]; }
                         }
                     }
-                } else {
+                } else if (ck->use_u16 && seg->amt_enc == ADB_ENC_DELTA32) {
+                    const uint16_t* p16 = ck->perm16;
+                    const uint32_t* amts = seg->amounts_u32;
                     for (uint32_t j = p1; j < ck->nrows; j++) {
                         uint32_t r = p16[j];
-                        int64_t t = seg_ts_at(seg, r);
-                        if (t >= ts_lo && t <= ts_hi) {
+                        if (r >= rlo && r < rhi) {
                             uint8_t st = sts[r];
                             if (st == u1) { tc1++; tsum1 += abase + (int64_t)amts[r]; }
                             else if (st == u2) { tc2++; tsum2 += abase + (int64_t)amts[r]; }
+                        }
+                    }
+                } else if (!ck->use_u16 && seg->amt_enc == ADB_ENC_U16) {
+                    const uint32_t* perm = ck->perm;
+                    const uint16_t* amts = seg->amounts_u16;
+                    for (uint32_t j = p1; j < ck->nrows; j++) {
+                        uint32_t r = perm[j];
+                        if (r >= rlo && r < rhi) {
+                            uint8_t st = sts[r];
+                            if (st == u1) { tc1++; tsum1 += abase + (int64_t)amts[r]; }
+                            else if (st == u2) { tc2++; tsum2 += abase + (int64_t)amts[r]; }
+                        }
+                    }
+                } else if (!ck->use_u16 && seg->amt_enc == ADB_ENC_DELTA32) {
+                    const uint32_t* perm = ck->perm;
+                    const uint32_t* amts = seg->amounts_u32;
+                    for (uint32_t j = p1; j < ck->nrows; j++) {
+                        uint32_t r = perm[j];
+                        if (r >= rlo && r < rhi) {
+                            uint8_t st = sts[r];
+                            if (st == u1) { tc1++; tsum1 += abase + (int64_t)amts[r]; }
+                            else if (st == u2) { tc2++; tsum2 += abase + (int64_t)amts[r]; }
+                        }
+                    }
+                } else {
+                    for (uint32_t j = p1; j < ck->nrows; j++) {
+                        uint32_t r = crack_perm_at(ck, j);
+                        if (r >= rlo && r < rhi) {
+                            uint8_t st = sts[r];
+                            if (st == u1) { tc1++; tsum1 += seg_amt_at(seg, r); }
+                            else if (st == u2) { tc2++; tsum2 += seg_amt_at(seg, r); }
                         }
                     }
                 }
@@ -4279,6 +4582,7 @@ int64_t adb_c_cat_agg_status(void* cp, int64_t ts_lo, int64_t ts_hi, int64_t amt
                     }
                 }
             }
+            adb_seg_unpin_mask(seg, q3_mask);
             tsc += (int64_t)(sc1 + (ck->nrows - p1));
             c->last_stats[2] += 1;
         } else {
@@ -4369,6 +4673,9 @@ int64_t adb_c_cat_count_status_amt(void* cp, int64_t status, int64_t lo, int64_t
         }
         c->last_stats[5] = e->seg_id;
         if (e->crack[COL_AMOUNT]) {
+            const uint32_t csm = (1u << COL_STATUS) | (1u << COL_AMOUNT);
+            const int cson = seg->on_disk;
+            adb_seg_pin_ensure_mask(seg, csm);
             adb_crack_index* ck = e->crack[COL_AMOUNT];
             uint32_t sc1 = 0, sc2 = 0;
             uint32_t p1 = crack_ensure_bound(ck, seg, lo, &sc1);
@@ -4404,6 +4711,7 @@ int64_t adb_c_cat_count_status_amt(void* cp, int64_t status, int64_t lo, int64_t
             total += cnt;
             g_last_scanned = (int64_t)(sc1 + sc2 + (p2 > p1 ? p2 - p1 : 0));
             c->last_stats[2] += 1;
+            if (cson) adb_seg_unpin_mask(seg, csm);
         } else if (e->hidx[COL_STATUS]) {
             total += adb_c_hidx_count_eq_range(e->hidx[COL_STATUS], seg, status, "", COL_AMOUNT, lo, hi);
             c->last_stats[2] += 1;
@@ -5254,6 +5562,7 @@ int64_t adb_c_wal_append_seg(void* wp, void* sp, int64_t start_row, int64_t nrow
         pthread_mutex_unlock(&w->mu);
         return -1;
     }
+    adb_seg_pin_ensure_mask(seg, 0x3Fu);
     uint8_t* p = w->wbuf + ADB_WAL_RHDR_SIZE;
     wal_put_u32(p, nr); p += 4;
     for (uint32_t i = s0; i < s0 + nr; i++) {
@@ -5269,6 +5578,7 @@ int64_t adb_c_wal_append_seg(void* wp, void* sp, int64_t start_row, int64_t nrow
         wal_put_u16(p, (uint16_t)tlen); p += 2;
         if (tlen > 0) { memcpy(p, tag, tlen); p += tlen; }
     }
+    adb_seg_unpin_mask(seg, 0x3Fu);
     int rc = wal_commit_locked(w, plen, nr);
     pthread_mutex_unlock(&w->mu);
     return (rc == 0) ? (int64_t)nr : -1;
@@ -5425,4 +5735,308 @@ int64_t adb_c_wal_append_raw(const char* path, const char* bytes) {
     int rc = wal_write_all(fd, (const uint8_t*)bytes, n);
     close(fd);
     return (rc == 0) ? (int64_t)n : -1;
+}
+
+/* ============================================================================
+ * Disk-Backed Immutable Segments, Bounded LRU Column Cache, Manifest & WAL Checkpoint
+ * ============================================================================ */
+
+static int64_t g_manifest_last_lsn = 0;
+
+int64_t adb_c_cat_set_cache_budget(void* cp, int64_t budget_bytes) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC) return -1;
+    size_t b = (budget_bytes > 0) ? (size_t)budget_bytes : 0;
+    if (!c->cache) {
+        c->cache = adb_cache_new(b);
+        if (!c->cache) return -1;
+    } else {
+        pthread_mutex_lock(&c->cache->mu);
+        c->cache->budget_bytes = b;
+        adb_cache_evict_locked(c->cache, 0);
+        pthread_mutex_unlock(&c->cache->mu);
+    }
+    return 0;
+}
+
+int64_t adb_c_cat_cache_stat(void* cp, int64_t slot) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC || !c->cache) return 0;
+    adb_col_cache* cc = c->cache;
+    pthread_mutex_lock(&cc->mu);
+    int64_t v = 0;
+    switch (slot) {
+        case 0: v = (int64_t)cc->budget_bytes; break;
+        case 1: v = (int64_t)cc->used_bytes; break;
+        case 2: v = (int64_t)cc->peak_used_bytes; break;
+        case 3: v = (int64_t)cc->hits; break;
+        case 4: v = (int64_t)cc->misses; break;
+        case 5: v = (int64_t)cc->evictions; break;
+        case 6: v = (int64_t)cc->evicted_bytes; break;
+        case 7: v = (int64_t)cc->pread_ops; break;
+        case 8: v = (int64_t)cc->pread_bytes; break;
+        case 9: v = (int64_t)cc->flush_segs; break;
+        case 10: v = (int64_t)cc->flush_bytes; break;
+        case 11: {
+            int64_t rc = 0;
+            for (uint32_t i = 0; i < c->len; i++) {
+                adb_segment* seg = c->entries[i].seg;
+                if (!seg) continue;
+                for (int k = 0; k < 6; k++) {
+                    if (seg->col_resident[k] && seg->col_len[k] > 0) rc++;
+                }
+            }
+            v = rc;
+            break;
+        }
+        default: v = 0; break;
+    }
+    pthread_mutex_unlock(&cc->mu);
+    return v;
+}
+
+int64_t adb_c_seg_flush_disk(void* sp, void* cp, const char* seg_path, int64_t seg_id, int64_t sync_mode) {
+    adb_segment* seg = (adb_segment*)sp;
+    adb_catalog* c = (adb_catalog*)cp;
+    adb_col_cache* cc = (c && c->magic == ADB_CAT_MAGIC) ? c->cache : NULL;
+    return adb_seg_flush_to_disk(seg, cc, seg_path, (uint64_t)seg_id, (int)sync_mode);
+}
+
+void* adb_c_seg_open_disk(const char* seg_path, void* cp) {
+    adb_catalog* c = (adb_catalog*)cp;
+    adb_col_cache* cc = (c && c->magic == ADB_CAT_MAGIC) ? c->cache : NULL;
+    return adb_seg_open_from_disk(seg_path, cc);
+}
+
+int64_t adb_c_seg_disk_id(void* sp) {
+    adb_segment* seg = (adb_segment*)sp;
+    if (!seg || seg->magic != ADB_SEG_MAGIC) return 0;
+    return (int64_t)seg->disk_seg_id;
+}
+
+int64_t adb_c_manifest_save(const char* dir_path, void* cp, int64_t checkpoint_lsn, int64_t sync_mode) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!dir_path || !c || c->magic != ADB_CAT_MAGIC) return -1;
+    mkdir(dir_path, 0755);
+
+    uint32_t n_disk = 0;
+    for (uint32_t i = 0; i < c->len; i++) {
+        if (c->entries[i].seg && c->entries[i].seg->on_disk) n_disk++;
+    }
+
+    size_t dlen = strlen(dir_path);
+    char* mpath = (char*)malloc(dlen + 32);
+    char* tpath = (char*)malloc(dlen + 36);
+    if (!mpath || !tpath) { free(mpath); free(tpath); return -1; }
+    snprintf(mpath, dlen + 32, "%s/manifest.bin", dir_path);
+    snprintf(tpath, dlen + 36, "%s/manifest.bin.tmp", dir_path);
+
+    size_t total = 24 + (size_t)n_disk * 8;
+    uint8_t* buf = (uint8_t*)calloc(1, total);
+    if (!buf) { free(mpath); free(tpath); return -1; }
+
+    adb_put_u32(buf + 0, ADB_MAN_FILE_MAGIC);
+    adb_put_u32(buf + 4, ADB_MAN_FILE_VER);
+    adb_put_u64(buf + 8, (uint64_t)checkpoint_lsn);
+    adb_put_u32(buf + 16, n_disk);
+    adb_put_u32(buf + 20, 0);
+    uint32_t idx = 0;
+    for (uint32_t i = 0; i < c->len; i++) {
+        if (c->entries[i].seg && c->entries[i].seg->on_disk) {
+            adb_put_u64(buf + 24 + (size_t)idx * 8, c->entries[i].seg->disk_seg_id);
+            idx++;
+        }
+    }
+    uint32_t crc = adb_crc32_buf(buf, total);
+    adb_put_u32(buf + 20, crc);
+
+    int fd = open(tpath, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) { free(buf); free(mpath); free(tpath); return -1; }
+    int wrc = adb_write_all_fd(fd, buf, total);
+    if (wrc == 0 && sync_mode >= 1) wrc = fdatasync(fd);
+    close(fd);
+    free(buf);
+    if (wrc != 0 || rename(tpath, mpath) != 0) {
+        unlink(tpath);
+        free(mpath); free(tpath);
+        return -1;
+    }
+    free(mpath); free(tpath);
+    return (int64_t)n_disk;
+}
+
+void* adb_c_manifest_load_segs(const char* dir_path, void* cp) {
+    adb_catalog* c = (adb_catalog*)cp;
+    adb_col_cache* cc = (c && c->magic == ADB_CAT_MAGIC) ? c->cache : NULL;
+    g_manifest_last_lsn = 0;
+    if (!dir_path) return NULL;
+    size_t dlen = strlen(dir_path);
+    char* mpath = (char*)malloc(dlen + 32);
+    if (!mpath) return NULL;
+    snprintf(mpath, dlen + 32, "%s/manifest.bin", dir_path);
+    int fd = open(mpath, O_RDONLY);
+    free(mpath);
+    if (fd < 0) return NULL;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 24) { close(fd); return NULL; }
+    uint8_t* buf = (uint8_t*)malloc((size_t)st.st_size);
+    if (!buf) { close(fd); return NULL; }
+    if (adb_pread_all_fd(fd, buf, (size_t)st.st_size, 0) != 0) { free(buf); close(fd); return NULL; }
+    close(fd);
+
+    if (adb_get_u32(buf + 0) != ADB_MAN_FILE_MAGIC ||
+        adb_get_u32(buf + 4) != ADB_MAN_FILE_VER) {
+        free(buf); return NULL;
+    }
+    uint32_t stored_crc = adb_get_u32(buf + 20);
+    adb_put_u32(buf + 20, 0);
+    if (adb_crc32_buf(buf, (size_t)st.st_size) != stored_crc) { free(buf); return NULL; }
+
+    uint64_t ckpt_lsn = adb_get_u64(buf + 8);
+    uint32_t n_segs = adb_get_u32(buf + 16);
+    if ((size_t)st.st_size < 24 + (size_t)n_segs * 8) { free(buf); return NULL; }
+
+    adb_seg_list* list = (adb_seg_list*)calloc(1, sizeof(adb_seg_list));
+    if (!list) { free(buf); return NULL; }
+    if (n_segs > 0) {
+        list->items = (adb_segment**)malloc((size_t)n_segs * sizeof(adb_segment*));
+        if (!list->items) { free(list); free(buf); return NULL; }
+    }
+    char* spath = (char*)malloc(dlen + 64);
+    if (!spath) { free(list->items); free(list); free(buf); return NULL; }
+
+    for (uint32_t i = 0; i < n_segs; i++) {
+        uint64_t sid = adb_get_u64(buf + 24 + (size_t)i * 8);
+        snprintf(spath, dlen + 64, "%s/seg_%llu.seg", dir_path, (unsigned long long)sid);
+        adb_segment* seg = adb_seg_open_from_disk(spath, cc);
+        if (!seg) {
+            for (size_t k = 0; k < list->len; k++) adb_seg_finalizer(list->items[k]);
+            free(list->items); free(list); free(spath); free(buf);
+            return NULL;
+        }
+        list->items[list->len++] = seg;
+    }
+    free(spath);
+    free(buf);
+    g_manifest_last_lsn = (int64_t)ckpt_lsn;
+    return list;
+}
+
+int64_t adb_c_manifest_last_lsn(void) {
+    return g_manifest_last_lsn;
+}
+
+int64_t adb_c_wal_checkpoint(void* wp) {
+    adb_wal* w = (adb_wal*)wp;
+    if (!w || w->magic != ADB_WAL_STRUCT_MAGIC) return -1;
+    pthread_mutex_lock(&w->mu);
+    uint64_t ckpt_lsn = w->lsn;
+    if (ftruncate(w->fd, ADB_WAL_HDR_SIZE) != 0) {
+        pthread_mutex_unlock(&w->mu);
+        return -1;
+    }
+    lseek(w->fd, ADB_WAL_HDR_SIZE, SEEK_SET);
+    w->bytes_written = ADB_WAL_HDR_SIZE;
+    w->bytes_since_sync = 0;
+    if (w->sync_mode >= 1) {
+        if (fdatasync(w->fd) == 0) w->sync_count++;
+    }
+    pthread_mutex_unlock(&w->mu);
+    return (int64_t)ckpt_lsn;
+}
+
+void* adb_c_wal_replay_after(const char* path, int64_t chunk_in, int64_t after_lsn) {
+    if (!path || chunk_in <= 0 || chunk_in > 4194304) return NULL;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    uint8_t hdr[ADB_WAL_HDR_SIZE];
+    if (wal_read_exact(fd, hdr, sizeof(hdr)) != 1 ||
+        wal_get_u32(hdr + 0) != ADB_WAL_FILE_MAGIC ||
+        wal_get_u32(hdr + 4) != ADB_WAL_VERSION) {
+        close(fd);
+        return NULL;
+    }
+
+    uint32_t chunk_sz = (uint32_t)chunk_in;
+    adb_seg_list* list = (adb_seg_list*)calloc(1, sizeof(adb_seg_list));
+    if (!list) { close(fd); return NULL; }
+    size_t cap = 32;
+    list->items = (adb_segment**)malloc(cap * sizeof(adb_segment*));
+    if (!list->items) { free(list); close(fd); return NULL; }
+
+    adb_segment* cur = NULL;
+    uint8_t* pbuf = NULL;
+    size_t pbuf_cap = 0;
+
+    for (;;) {
+        uint8_t rh[ADB_WAL_RHDR_SIZE];
+        if (wal_read_exact(fd, rh, sizeof(rh)) != 1) break;
+        uint32_t rmagic = wal_get_u32(rh + 0);
+        uint32_t rtype = wal_get_u32(rh + 4);
+        uint32_t plen = wal_get_u32(rh + 8);
+        uint32_t rcrc = wal_get_u32(rh + 12);
+        uint64_t rlsn = wal_get_u64(rh + 16);
+        if (rmagic != ADB_WAL_REC_MAGIC || rtype != ADB_WAL_REC_BATCH || plen < 4 || plen > (128u << 20)) break;
+        if (plen > pbuf_cap) {
+            uint8_t* nb = (uint8_t*)realloc(pbuf, plen);
+            if (!nb) goto fail_ra;
+            pbuf = nb;
+            pbuf_cap = plen;
+        }
+        if (wal_read_exact(fd, pbuf, plen) != 1) break;
+        if (adb_crc32(pbuf, plen) != rcrc) break;
+        if (after_lsn > 0 && rlsn <= (uint64_t)after_lsn) continue;
+
+        const uint8_t* p = pbuf;
+        const uint8_t* end = pbuf + plen;
+        uint32_t nr = wal_get_u32(p); p += 4;
+        for (uint32_t r = 0; r < nr; r++) {
+            if ((size_t)(end - p) < 34) break;
+            int64_t id = wal_get_i64(p); p += 8;
+            int64_t ts = wal_get_i64(p); p += 8;
+            int32_t ten = wal_get_i32(p); p += 4;
+            int32_t st = wal_get_i32(p); p += 4;
+            int64_t amt = wal_get_i64(p); p += 8;
+            uint16_t tlen = wal_get_u16(p); p += 2;
+            if ((size_t)(end - p) < tlen) break;
+            const char* tag = (const char*)p;
+            p += tlen;
+
+            if (!cur || cur->nrows >= chunk_sz) {
+                if (cur) adb_seg_compute_meta(cur);
+                cur = alloc_seg_with_cap(chunk_sz);
+                if (!cur) goto fail_ra;
+                if (list->len >= cap) {
+                    cap *= 2;
+                    adb_segment** ni = (adb_segment**)realloc(list->items, cap * sizeof(adb_segment*));
+                    if (!ni) { adb_seg_finalizer(cur); goto fail_ra; }
+                    list->items = ni;
+                }
+                list->items[list->len++] = cur;
+            }
+            int32_t tc = adb_intern_tag(&cur->tag_dict, &cur->tag_lens, &cur->tag_dict_len, &cur->tag_dict_cap, tag, tlen);
+            if (tc < 0) goto fail_ra;
+            uint32_t idx = cur->nrows++;
+            cur->ids[idx] = id;
+            cur->tss[idx] = ts;
+            cur->tenants[idx] = ten;
+            cur->statuses[idx] = st;
+            cur->amounts[idx] = amt;
+            cur->tag_codes[idx] = tc;
+        }
+    }
+    if (cur) adb_seg_compute_meta(cur);
+    free(pbuf);
+    close(fd);
+    adb_maybe_trim(1);
+    return list;
+
+fail_ra:
+    free(pbuf);
+    for (size_t k = 0; k < list->len; k++) adb_seg_finalizer(list->items[k]);
+    free(list->items);
+    free(list);
+    close(fd);
+    return NULL;
 }

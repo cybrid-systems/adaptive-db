@@ -34,7 +34,9 @@
         adb-cat-snap-tot adb-cat-snap-unidx adb-cat-snap-scan-us adb-cat-snap-wall-ms
         adb-cat-last-trigger adb-cat-take-max-query-us adb-cat-tpl-sample-arg adb-cat-tpl-sample-tag
         adb-cat-set-time-threshold! adb-delta-push-csv-shard! adb-delta-merge-shards! adb-delta-shard-rows adb-cat-insert-line
-        adb-wal-open adb-wal-close! adb-wal-append-row! adb-wal-append-seg! adb-wal-sync! adb-wal-replay adb-wal-stats adb-cat-set-wal! adb-wal-append-raw!)
+        adb-wal-open adb-wal-close! adb-wal-append-row! adb-wal-append-seg! adb-wal-sync! adb-wal-replay adb-wal-stats adb-cat-set-wal! adb-wal-append-raw!
+        adb-cat-set-cache-budget! adb-cat-cache-stats adb-seg-flush-disk! adb-seg-open-disk adb-seg-disk-id
+        adb-manifest-save! adb-manifest-load-segs adb-manifest-last-lsn adb-wal-checkpoint! adb-wal-replay-after)
 
 (require "std/fs" all:)
 
@@ -148,6 +150,16 @@
 (define *f-wal-replay* #f)
 (define *f-cat-set-wal* #f)
 (define *f-wal-append-raw* #f)
+(define *f-cat-set-cache-budget* #f)
+(define *f-cat-cache-stat* #f)
+(define *f-seg-flush-disk* #f)
+(define *f-seg-open-disk* #f)
+(define *f-seg-disk-id* #f)
+(define *f-manifest-save* #f)
+(define *f-manifest-load-segs* #f)
+(define *f-manifest-last-lsn* #f)
+(define *f-wal-checkpoint* #f)
+(define *f-wal-replay-after* #f)
 (define *f-cat-snap-unidx* #f)
 (define *f-cat-snap-scan* #f)
 (define *f-cat-snap-wall* #f)
@@ -294,6 +306,16 @@
                           (set! *f-wal-replay* (c-func lib "adb_c_wal_replay" "(String Int) -> Opaque"))
                           (set! *f-cat-set-wal* (c-func lib "adb_c_cat_set_wal" "(Handle:adb-cat Handle:adb-wal) -> Void"))
                           (set! *f-wal-append-raw* (c-func lib "adb_c_wal_append_raw" "(String String) -> Int"))
+                          (set! *f-cat-set-cache-budget* (c-func lib "adb_c_cat_set_cache_budget" "(Handle:adb-cat Int) -> Int"))
+                          (set! *f-cat-cache-stat* (c-func lib "adb_c_cat_cache_stat" "(Handle:adb-cat Int) -> Int"))
+                          (set! *f-seg-flush-disk* (c-func lib "adb_c_seg_flush_disk" "(Handle:adb-seg Handle:adb-cat String Int Int) -> Int"))
+                          (set! *f-seg-open-disk* (c-func lib "adb_c_seg_open_disk" "(String Handle:adb-cat) -> Opaque"))
+                          (set! *f-seg-disk-id* (c-func lib "adb_c_seg_disk_id" "(Handle:adb-seg) -> Int"))
+                          (set! *f-manifest-save* (c-func lib "adb_c_manifest_save" "(String Handle:adb-cat Int Int) -> Int"))
+                          (set! *f-manifest-load-segs* (c-func lib "adb_c_manifest_load_segs" "(String Handle:adb-cat) -> Opaque"))
+                          (set! *f-manifest-last-lsn* (c-func lib "adb_c_manifest_last_lsn" "() -> Int"))
+                          (set! *f-wal-checkpoint* (c-func lib "adb_c_wal_checkpoint" "(Handle:adb-wal) -> Int"))
+                          (set! *f-wal-replay-after* (c-func lib "adb_c_wal_replay_after" "(String Int Int) -> Opaque"))
                           (set! *adb-native-ok* #t)
                           #t)
                         (begin (set! *adb-native-ok* #f) #f))))
@@ -641,3 +663,61 @@
 (define (adb-cat-set-wal! ch wh) (*f-cat-set-wal* ch wh))
 
 (define (adb-wal-append-raw! path s) (*f-wal-append-raw* path s))
+
+;; --- Disk-Backed Segments, Bounded LRU Column Cache, Manifest & WAL Checkpoint ---
+(define (adb-cat-set-cache-budget! ch budget-bytes) (*f-cat-set-cache-budget* ch budget-bytes))
+(define (adb-cat-cache-stats ch)
+  (vector (*f-cat-cache-stat* ch 0)
+          (*f-cat-cache-stat* ch 1)
+          (*f-cat-cache-stat* ch 2)
+          (*f-cat-cache-stat* ch 3)
+          (*f-cat-cache-stat* ch 4)
+          (*f-cat-cache-stat* ch 5)
+          (*f-cat-cache-stat* ch 6)
+          (*f-cat-cache-stat* ch 7)
+          (*f-cat-cache-stat* ch 8)
+          (*f-cat-cache-stat* ch 9)
+          (*f-cat-cache-stat* ch 10)
+          (*f-cat-cache-stat* ch 11)))
+
+(define (adb-seg-flush-disk! sh ch seg-path seg-id sync-mode)
+  (*f-seg-flush-disk* sh ch seg-path seg-id sync-mode))
+
+(define (adb-seg-open-disk seg-path ch)
+  (define p (*f-seg-open-disk* seg-path ch))
+  (if (= (*c-opaque->int* p) 0) #f (wrap-seg-ptr p)))
+
+(define (adb-seg-disk-id sh) (*f-seg-disk-id* sh))
+
+(define (adb-manifest-save! dir-path ch ckpt-lsn sync-mode)
+  (*f-manifest-save* dir-path ch ckpt-lsn sync-mode))
+
+(define (adb-manifest-load-segs dir-path ch)
+  (define lst (*f-manifest-load-segs* dir-path ch))
+  (if (= (*c-opaque->int* lst) 0)
+      (make-vector 0 #f)
+      (let* ((n (*f-list-len* lst))
+             (out (make-vector n #f)))
+        (let loop ((i 0))
+          (when (< i n)
+            (vector-set! out i (wrap-seg-ptr (*f-list-take* lst i)))
+            (loop (+ i 1))))
+        (*f-list-free* lst)
+        out)))
+
+(define (adb-manifest-last-lsn) (*f-manifest-last-lsn*))
+
+(define (adb-wal-checkpoint! wh) (*f-wal-checkpoint* wh))
+
+(define (adb-wal-replay-after path chunk-size after-lsn)
+  (define lst (*f-wal-replay-after* path chunk-size after-lsn))
+  (if (= (*c-opaque->int* lst) 0)
+      (make-vector 0 #f)
+      (let* ((n (*f-list-len* lst))
+             (out (make-vector n #f)))
+        (let loop ((i 0))
+          (when (< i n)
+            (vector-set! out i (wrap-seg-ptr (*f-list-take* lst i)))
+            (loop (+ i 1))))
+        (*f-list-free* lst)
+        out)))
