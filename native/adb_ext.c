@@ -11,6 +11,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <pthread.h>
 
 #include "aura_ext.h"
 
@@ -3127,6 +3129,19 @@ typedef struct adb_catalog {
     int64_t        win_hot_sid;
     int64_t        last_sample_args[5]; /* concrete args of most recent unindexed query */
     char           last_sample_tag[32];
+    /* v2-4 dual-threshold window */
+    int64_t        win_start_ms;       /* monotonic ms of first query in current window; 0 = empty */
+    int64_t        win_scan_us;        /* cumulative engine query time in current window */
+    int64_t        time_threshold_ms;  /* T */
+    int64_t        snap_tot[7];        /* per-template counts of the window handed to Aura */
+    int64_t        snap_unidx[7];
+    int64_t        snap_scan_us;
+    int64_t        snap_wall_ms;
+    int64_t        last_query_us;
+    int64_t        max_query_us;       /* max engine query time since last read */
+    int64_t        last_trigger;       /* 1 = count, 2 = time */
+    int64_t        sample_args[7][5];  /* most recent args per template */
+    char           sample_tags[7][32];
 } adb_catalog;
 
 static char*  g_cat_buf = NULL;
@@ -3261,7 +3276,8 @@ const char* adb_c_cat_query_pk(void* cp, int64_t id) {
     if (!c || c->magic != ADB_CAT_MAGIC) return "";
     memset(c->last_stats, 0, sizeof(c->last_stats));
     if (c->len > 0) c->last_stats[5] = c->entries[c->len - 1].seg_id;
-    if (c->delta && c->delta->nrows > 0) {
+    if (c->delta && c->delta->nrows > 0 &&
+        id >= c->delta->zm_min[COL_ID] && id <= c->delta->zm_max[COL_ID]) {
         int64_t ri = adb_c_seg_find_pk(c->delta, id);
         c->last_stats[4] += 1;
         if (ri >= 0) {
@@ -3299,7 +3315,9 @@ const char* adb_c_cat_query_tenant_ts(void* cp, int64_t tenant, int64_t lo, int6
     memset(c->last_stats, 0, sizeof(c->last_stats));
     if (c->len > 0) c->last_stats[5] = c->entries[c->len - 1].seg_id;
     int64_t got = 0;
-    if (c->delta && c->delta->nrows > 0 && got < k) {
+    if (c->delta && c->delta->nrows > 0 && got < k &&
+        tenant >= c->delta->zm_min[COL_TENANT] && tenant <= c->delta->zm_max[COL_TENANT] &&
+        hi >= c->delta->zm_min[COL_TS] && lo <= c->delta->zm_max[COL_TS]) {
         int64_t n = adb_c_seg_scan_and2_eq_range(c->delta, COL_TENANT, tenant, "", COL_TS, lo, hi);
         c->last_stats[4] += g_last_scanned;
         if (n > 0) {
@@ -3343,7 +3361,10 @@ const char* adb_c_cat_query_incident(void* cp, int64_t tenant, int64_t status, c
     memset(c->last_stats, 0, sizeof(c->last_stats));
     if (c->len > 0) c->last_stats[5] = c->entries[c->len - 1].seg_id;
     int64_t got = 0;
-    if (c->delta && c->delta->nrows > 0 && got < k) {
+    if (c->delta && c->delta->nrows > 0 && got < k &&
+        tenant >= c->delta->zm_min[COL_TENANT] && tenant <= c->delta->zm_max[COL_TENANT] &&
+        status >= c->delta->zm_min[COL_STATUS] && status <= c->delta->zm_max[COL_STATUS] &&
+        ts_lo <= c->delta->zm_max[COL_TS]) {
         int64_t n = adb_c_seg_scan_and4(c->delta, COL_TENANT, tenant, COL_STATUS, status, COL_TAG, tag, COL_TS, ts_lo);
         c->last_stats[4] += g_last_scanned;
         if (n > 0) {
@@ -3398,14 +3419,36 @@ int64_t adb_c_cat_agg_status(void* cp, int64_t ts_lo, int64_t ts_hi, int64_t amt
             continue;
         }
         c->last_stats[5] = c->entries[i].seg_id;
-        adb_c_seg_agg_status(seg, ts_lo, ts_hi, amt_lo, s1, s2);
-        tc1 += g_agg_out[0]; tsum1 += g_agg_out[1];
-        tc2 += g_agg_out[2]; tsum2 += g_agg_out[3];
-        tsc += g_agg_out[4];
-        if (c->entries[i].crack[COL_AMOUNT]) c->last_stats[2] += 1;
-        else c->last_stats[3] += 1;
+        if (c->entries[i].crack[COL_AMOUNT]) {
+            adb_crack_index* ck = c->entries[i].crack[COL_AMOUNT];
+            uint32_t sc1 = 0;
+            uint32_t p1 = crack_ensure_bound(ck, seg, amt_lo, &sc1);
+            const uint32_t* perm = ck->perm;
+            const int64_t* tss = seg->tss;
+            const int32_t* sts = seg->statuses;
+            const int64_t* amts = seg->amounts;
+            for (uint32_t j = p1; j < ck->nrows; j++) {
+                uint32_t r = perm[j];
+                int64_t t = tss[r];
+                if (t >= ts_lo && t <= ts_hi) {
+                    int64_t st = (int64_t)sts[r];
+                    if (st == s1) { tc1++; tsum1 += amts[r]; }
+                    else if (st == s2) { tc2++; tsum2 += amts[r]; }
+                }
+            }
+            tsc += (int64_t)(sc1 + (ck->nrows - p1));
+            c->last_stats[2] += 1;
+        } else {
+            adb_c_seg_agg_status(seg, ts_lo, ts_hi, amt_lo, s1, s2);
+            tc1 += g_agg_out[0]; tsum1 += g_agg_out[1];
+            tc2 += g_agg_out[2]; tsum2 += g_agg_out[3];
+            tsc += g_agg_out[4];
+            c->last_stats[3] += 1;
+        }
     }
-    if (c->delta && c->delta->nrows > 0) {
+    if (c->delta && c->delta->nrows > 0 &&
+        ts_lo <= c->delta->zm_max[COL_TS] && ts_hi >= c->delta->zm_min[COL_TS] &&
+        amt_lo <= c->delta->zm_max[COL_AMOUNT]) {
         adb_c_seg_agg_status(c->delta, ts_lo, ts_hi, amt_lo, s1, s2);
         tc1 += g_agg_out[0]; tsum1 += g_agg_out[1];
         tc2 += g_agg_out[2]; tsum2 += g_agg_out[3];
@@ -3482,7 +3525,21 @@ int64_t adb_c_cat_count_status_amt(void* cp, int64_t status, int64_t lo, int64_t
             continue;
         }
         c->last_stats[5] = e->seg_id;
-        if (e->hidx[COL_STATUS]) {
+        if (e->crack[COL_AMOUNT]) {
+            adb_crack_index* ck = e->crack[COL_AMOUNT];
+            uint32_t sc1 = 0, sc2 = 0;
+            uint32_t p1 = crack_ensure_bound(ck, seg, lo, &sc1);
+            uint32_t p2 = crack_ensure_bound(ck, seg, hi + 1, &sc2);
+            const uint32_t* perm = ck->perm;
+            const int32_t* sts = seg->statuses;
+            int64_t cnt = 0;
+            for (uint32_t j = p1; j < p2; j++) {
+                if ((int64_t)sts[perm[j]] == status) cnt++;
+            }
+            total += cnt;
+            g_last_scanned = (int64_t)(sc1 + sc2 + (p2 > p1 ? p2 - p1 : 0));
+            c->last_stats[2] += 1;
+        } else if (e->hidx[COL_STATUS]) {
             total += adb_c_hidx_count_eq_range(e->hidx[COL_STATUS], seg, status, "", COL_AMOUNT, lo, hi);
             c->last_stats[2] += 1;
         } else {
@@ -3491,7 +3548,9 @@ int64_t adb_c_cat_count_status_amt(void* cp, int64_t status, int64_t lo, int64_t
         }
         c->last_stats[4] += g_last_scanned;
     }
-    if (c->delta && c->delta->nrows > 0) {
+    if (c->delta && c->delta->nrows > 0 &&
+        status >= c->delta->zm_min[COL_STATUS] && status <= c->delta->zm_max[COL_STATUS] &&
+        hi >= c->delta->zm_min[COL_AMOUNT] && lo <= c->delta->zm_max[COL_AMOUNT]) {
         total += adb_c_seg_count_and2_eq_range(c->delta, COL_STATUS, status, "", COL_AMOUNT, lo, hi);
         c->last_stats[4] += g_last_scanned;
     }
@@ -3508,12 +3567,32 @@ void adb_c_cat_config(void* cp, int64_t adaptive_on, int64_t win_size) {
     c->adaptive_on = adaptive_on ? 1 : 0;
     c->win_size = (win_size > 0) ? win_size : 20;
     c->win_queries = 0;
+    c->win_scan_us = 0;
+    c->win_start_ms = 0;
+    if (c->time_threshold_ms <= 0) c->time_threshold_ms = 1000;
 }
+
+
+static int64_t adb_mono_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+static int64_t g_q_t0_us = 0;
 
 int64_t adb_c_cat_should_decide(void* cp) {
     adb_catalog* c = (adb_catalog*)cp;
     if (!c || c->magic != ADB_CAT_MAGIC || !c->adaptive_on) return 0;
-    if (c->win_queries < c->win_size) return 0;
+    if (c->win_queries <= 0) return 0;
+    {
+        int64_t thr = c->time_threshold_ms > 0 ? c->time_threshold_ms : 1000;
+        int64_t now_ms = adb_mono_us() / 1000;
+        int count_ready = c->win_queries >= c->win_size;
+        int time_ready = (c->win_scan_us >= thr * 1000) ||
+                         (c->win_start_ms > 0 && now_ms - c->win_start_ms >= thr);
+        if (!count_ready && !time_ready) return 0;
+        c->last_trigger = count_ready ? 1 : 2;
+    }
     int64_t max_unidx = 0;
     for (int t = 1; t <= 6; t++) {
         if (c->win_unidx_cnt[t] > max_unidx) max_unidx = c->win_unidx_cnt[t];
@@ -3521,6 +3600,8 @@ int64_t adb_c_cat_should_decide(void* cp) {
     if (max_unidx < 3) {
         /* Converged steady state: reset window in C without stalling hot path */
         c->win_queries = 0;
+        c->win_scan_us = 0;
+        c->win_start_ms = 0;
         for (int t = 1; t <= 6; t++) { c->win_unidx_cnt[t] = 0; c->win_tot_cnt[t] = 0; }
         return 0;
     }
@@ -3541,10 +3622,16 @@ int64_t adb_c_cat_take_win_top(void* cp, int64_t* out_cnt) {
     if (!c || c->magic != ADB_CAT_MAGIC) return 0;
     int64_t best_t = 0, best_c = 0;
     for (int t = 1; t <= 6; t++) {
+        c->snap_tot[t] = c->win_tot_cnt[t];
+        c->snap_unidx[t] = c->win_unidx_cnt[t];
         if (c->win_unidx_cnt[t] > best_c) { best_c = c->win_unidx_cnt[t]; best_t = t; }
         c->win_unidx_cnt[t] = 0;
         c->win_tot_cnt[t] = 0;
     }
+    c->snap_scan_us = c->win_scan_us;
+    c->snap_wall_ms = c->win_start_ms > 0 ? adb_mono_us() / 1000 - c->win_start_ms : 0;
+    c->win_scan_us = 0;
+    c->win_start_ms = 0;
     c->win_queries = 0;
     if (out_cnt) *out_cnt = best_c;
     return best_t;
@@ -3578,8 +3665,21 @@ static void cat_record_q(adb_catalog* c, int tpl, int64_t a0, int64_t a1, int64_
     c->cum_stats[4] += c->last_stats[4];   /* rows_sc */
     if (c->last_stats[5] > 0) c->win_hot_sid = c->last_stats[5];
     if (c->adaptive_on) {
+        int64_t now_us = adb_mono_us();
+        int64_t dt = g_q_t0_us > 0 ? now_us - g_q_t0_us : 0;
+        if (dt < 0) dt = 0;
+        c->last_query_us = dt;
+        if (dt > c->max_query_us) c->max_query_us = dt;
+        if (c->win_queries == 0) c->win_start_ms = now_us / 1000;
+        c->win_scan_us += dt;
         c->win_queries++;
         c->win_tot_cnt[tpl]++;
+        c->sample_args[tpl][0] = a0; c->sample_args[tpl][1] = a1;
+        c->sample_args[tpl][2] = a2; c->sample_args[tpl][3] = a3;
+        if (tag) {
+            strncpy(c->sample_tags[tpl], tag, sizeof(c->sample_tags[tpl]) - 1);
+            c->sample_tags[tpl][sizeof(c->sample_tags[tpl]) - 1] = '\0';
+        }
         int used_idx = (c->last_stats[2] > 0 || c->last_stats[3] == 0);
         if (!used_idx) {
             c->win_unidx_cnt[tpl]++;
@@ -3614,9 +3714,21 @@ static const char* make_rows_resp(int64_t nrows, const char* body) {
 }
 
 /* Executes hot-path query lines in a single FFI call; returns "" if line should be handled by Aura. */
+const char* adb_c_cat_insert_line(void* cp, const char* line);
 const char* adb_c_cat_exec_line(void* cp, const char* line) {
     adb_catalog* c = (adb_catalog*)cp;
     if (!c || c->magic != ADB_CAT_MAGIC || !line) return "";
+    g_q_t0_us = adb_mono_us();
+    if (strncmp(line, "INS\t", 4) == 0) {
+        const char* r = adb_c_cat_insert_line(cp, line);
+        /* If the delta reached a segment, hand control back to Aura to freeze. */
+        if (c->delta && c->delta->nrows >= 65536) {
+            static char fr[96];
+            snprintf(fr, sizeof(fr), "FREEZE%s", r + 2);
+            return fr;
+        }
+        return r;
+    }
     if (strncmp(line, "Q1_PK\t", 6) == 0) {
         int64_t id = strtoll(line + 6, NULL, 10);
         const char* body = adb_c_cat_query_pk(c, id);
@@ -3693,4 +3805,176 @@ const char* adb_c_cat_exec_line(void* cp, const char* line) {
         return make_rows_resp(1, b);
     }
     return "";
+}
+
+/* --- v2-4 observation window accessors & per-writer sharded Delta append --- */
+
+int64_t adb_c_cat_snap_tot(void* cp, int64_t tpl) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC || tpl < 1 || tpl > 6) return 0;
+    return c->snap_tot[tpl];
+}
+int64_t adb_c_cat_snap_unidx(void* cp, int64_t tpl) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC || tpl < 1 || tpl > 6) return 0;
+    return c->snap_unidx[tpl];
+}
+int64_t adb_c_cat_snap_scan_us(void* cp) {
+    adb_catalog* c = (adb_catalog*)cp;
+    return (c && c->magic == ADB_CAT_MAGIC) ? c->snap_scan_us : 0;
+}
+int64_t adb_c_cat_snap_wall_ms(void* cp) {
+    adb_catalog* c = (adb_catalog*)cp;
+    return (c && c->magic == ADB_CAT_MAGIC) ? c->snap_wall_ms : 0;
+}
+int64_t adb_c_cat_last_trigger(void* cp) {
+    adb_catalog* c = (adb_catalog*)cp;
+    return (c && c->magic == ADB_CAT_MAGIC) ? c->last_trigger : 0;
+}
+int64_t adb_c_cat_take_max_query_us(void* cp) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC) return 0;
+    int64_t v = c->max_query_us;
+    c->max_query_us = 0;
+    return v;
+}
+int64_t adb_c_cat_tpl_sample_arg(void* cp, int64_t tpl, int64_t i) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC || tpl < 1 || tpl > 6 || i < 0 || i > 4) return 0;
+    return c->sample_args[tpl][i];
+}
+const char* adb_c_cat_tpl_sample_tag(void* cp, int64_t tpl) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC || tpl < 1 || tpl > 6) return "web";
+    return c->sample_tags[tpl][0] ? c->sample_tags[tpl] : "web";
+}
+void adb_c_cat_set_time_threshold(void* cp, int64_t ms) {
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC) return;
+    if (ms > 0) c->time_threshold_ms = ms;
+}
+
+/* Per-writer shards: each writer appends into its own staging segment under a
+ * per-shard mutex (writers on different shards never contend), then merges the
+ * staged rows into the shared delta under the delta mutex, in arrival order of
+ * the merge. Rows become visible to readers once merged; the server merges
+ * before every read, so visibility matches the single-buffer delta. */
+#define ADB_SHARDS 8
+typedef struct adb_shard_set {
+    adb_segment* owner;
+    adb_segment* shards[ADB_SHARDS];
+    pthread_mutex_t shard_mu[ADB_SHARDS];
+    pthread_mutex_t merge_mu;
+    uint64_t shard_rows[ADB_SHARDS];
+    uint64_t merged_rows;
+    struct adb_shard_set* next;
+} adb_shard_set;
+
+static adb_shard_set* g_shard_sets = NULL;
+static pthread_mutex_t g_shard_sets_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static adb_shard_set* shard_set_for(adb_segment* owner, int create) {
+    adb_shard_set* s;
+    pthread_mutex_lock(&g_shard_sets_mu);
+    for (s = g_shard_sets; s; s = s->next) if (s->owner == owner) break;
+    if (!s && create) {
+        s = (adb_shard_set*)calloc(1, sizeof(adb_shard_set));
+        if (s) {
+            s->owner = owner;
+            pthread_mutex_init(&s->merge_mu, NULL);
+            for (int i = 0; i < ADB_SHARDS; i++) pthread_mutex_init(&s->shard_mu[i], NULL);
+            s->next = g_shard_sets;
+            g_shard_sets = s;
+        }
+    }
+    pthread_mutex_unlock(&g_shard_sets_mu);
+    return s;
+}
+
+static void shard_merge_locked(adb_shard_set* s, int i) {
+    adb_segment* sh = s->shards[i];
+    adb_segment* d = s->owner;
+    if (!sh || sh->nrows == 0 || !d || d->magic != ADB_SEG_MAGIC) return;
+    for (uint32_t k = 0; k < sh->nrows; k++) {
+        int32_t tc = sh->tag_codes[k];
+        const char* tag = (tc >= 0 && (uint32_t)tc < sh->tag_dict_len) ? sh->tag_dict[tc] : "";
+        adb_c_delta_push(d, sh->ids[k], sh->tss[k], sh->tenants[k], sh->statuses[k], sh->amounts[k], tag);
+    }
+    s->merged_rows += sh->nrows;
+    sh->nrows = 0;
+    sh->checksum = 0;
+    sh->id_ordered = 1;
+    sh->ts_ordered = 1;
+}
+
+int64_t adb_c_delta_push_csv_shard(void* dp, int64_t shard, const char* csv) {
+    adb_segment* d = (adb_segment*)dp;
+    if (!d || d->magic != ADB_SEG_MAGIC || !csv) return -1;
+    int i = (int)(shard % ADB_SHARDS);
+    if (i < 0) i += ADB_SHARDS;
+    adb_shard_set* s = shard_set_for(d, 1);
+    if (!s) return -1;
+    pthread_mutex_lock(&s->shard_mu[i]);
+    if (!s->shards[i]) s->shards[i] = (adb_segment*)adb_c_delta_new(1024);
+    int64_t added = s->shards[i] ? adb_c_delta_push_csv(s->shards[i], csv) : -1;
+    if (added > 0) s->shard_rows[i] += (uint64_t)added;
+    pthread_mutex_unlock(&s->shard_mu[i]);
+    /* Merge this writer's staged rows into the shared delta under the delta mutex. */
+    pthread_mutex_lock(&s->merge_mu);
+    pthread_mutex_lock(&s->shard_mu[i]);
+    shard_merge_locked(s, i);
+    pthread_mutex_unlock(&s->shard_mu[i]);
+    pthread_mutex_unlock(&s->merge_mu);
+    return added;
+}
+
+int64_t adb_c_delta_merge_shards(void* dp) {
+    adb_segment* d = (adb_segment*)dp;
+    if (!d || d->magic != ADB_SEG_MAGIC) return 0;
+    adb_shard_set* s = shard_set_for(d, 0);
+    if (!s) return 0;
+    int64_t merged = 0;
+    pthread_mutex_lock(&s->merge_mu);
+    for (int i = 0; i < ADB_SHARDS; i++) {
+        pthread_mutex_lock(&s->shard_mu[i]);
+        if (s->shards[i]) merged += s->shards[i]->nrows;
+        shard_merge_locked(s, i);
+        pthread_mutex_unlock(&s->shard_mu[i]);
+    }
+    pthread_mutex_unlock(&s->merge_mu);
+    return merged;
+}
+
+int64_t adb_c_delta_shard_rows(void* dp, int64_t shard) {
+    adb_segment* d = (adb_segment*)dp;
+    if (!d || d->magic != ADB_SEG_MAGIC) return 0;
+    adb_shard_set* s = shard_set_for(d, 0);
+    if (!s) return 0;
+    if (shard < 0) return (int64_t)s->merged_rows;
+    return (int64_t)s->shard_rows[shard % ADB_SHARDS];
+}
+
+/* v2-4 low-overhead insert: one protocol line carries the whole batch.
+ * Format: INS\t<shard>\t<id,ts,tenant,status,amount,tag;id,ts,...>
+ * Appends through the writer's shard and merges into the shared delta.
+ * Returns "OK\t<added>\t<delta_rows>" or "" if the line is not an INS command. */
+const char* adb_c_cat_insert_line(void* cp, const char* line) {
+    static char resp[96];
+    adb_catalog* c = (adb_catalog*)cp;
+    if (!c || c->magic != ADB_CAT_MAGIC || !line || strncmp(line, "INS\t", 4) != 0) return "";
+    if (!c->delta) return "ERR\tno-delta";
+    char* e = NULL;
+    long shard = strtol(line + 4, &e, 10);
+    const char* body = (e && *e == '\t') ? e + 1 : (e ? e : line + 4);
+    size_t blen = strlen(body);
+    char* csv = (char*)malloc(blen + 2);
+    if (!csv) return "ERR\toom";
+    for (size_t i = 0; i < blen; i++) csv[i] = (body[i] == ';') ? '\n' : body[i];
+    csv[blen] = '\n';
+    csv[blen + 1] = '\0';
+    int64_t added = adb_c_delta_push_csv_shard(c->delta, (int64_t)shard, csv);
+    free(csv);
+    snprintf(resp, sizeof(resp), "OK\t%lld\t%u\n",
+             (long long)added, c->delta ? c->delta->nrows : 0);
+    return resp;
 }

@@ -64,11 +64,11 @@ if [[ ",${ENGINES}," == *",turso,"* ]]; then
   echo "==> [3/4] Running Turso baselines (WAL x3 + MVCC default-dba) x ${REPEAT}"
   for profile in default-dba full-index pk-only; do
     "${PYTHON_BIN}" "${SCRIPT_DIR}/turso_baseline.py" \
-      --scale "${SCALE}" --profile "${profile}" --mode wal --repeat "${REPEAT}" --seed "${SEED}" \
+      --scale "${SCALE}" --profile "${profile}" --journal wal --repeat "${REPEAT}" --seed "${SEED}" \
       --data "${DATA_DIR}" --out "${OUT_DIR}" "${PHASE_ARGS[@]}"
   done
   "${PYTHON_BIN}" "${SCRIPT_DIR}/turso_baseline.py" \
-    --scale "${SCALE}" --profile default-dba --mode mvcc --repeat "${REPEAT}" --seed "${SEED}" \
+    --scale "${SCALE}" --profile default-dba --journal mvcc --repeat "${REPEAT}" --seed "${SEED}" \
     --data "${DATA_DIR}" --out "${OUT_DIR}" "${PHASE_ARGS[@]}"
 fi
 

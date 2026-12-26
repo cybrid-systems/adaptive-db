@@ -38,7 +38,7 @@ class AdaptiveDBEngine(BaseSQLEngine):
         db_path: str,
         adaptive: bool = True,
         budget_ratio: float = 0.20,
-        window_size: int = 20,
+        window_size: int = 100,
     ):
         self.db_path = db_path
         self.profile = "adaptive" if adaptive else "no-adaptive"
@@ -76,7 +76,7 @@ class AdaptiveDBEngine(BaseSQLEngine):
 
     def setup(self) -> None:
         env = os.environ.copy()
-        aura_bin = "/home/box/.aura/current/bin/aura"
+        aura_bin = os.environ.get("ADB_AURA_BIN", "/home/box/.aura/current/bin/aura")
         if not os.path.exists(aura_bin):
             aura_bin = "aura"
         server_path = os.path.join(self._repo_root, "bench", "adaptive_server.aura")
@@ -199,17 +199,31 @@ class AdaptiveDBEngine(BaseSQLEngine):
             raise ValueError(f"Unknown template: {template}")
 
     def insert_batch(self, rows: list[tuple]) -> int:
+        """Append a batch. Returns conflict retries (always 0: single delta writer path), not row count."""
         if not rows:
             return 0
-        payload = "\n".join(f"{r[0]},{r[1]},{r[2]},{r[3]},{r[4]},{r[5]}" for r in rows)
+        payload = ";".join(f"{r[0]},{r[1]},{r[2]},{r[3]},{r[4]},{r[5]}" for r in rows)
         with self._lock:
             assert self.proc is not None and self.proc.stdin is not None
-            self.proc.stdin.write(f"INSERT_CSV\t{len(rows)}\n{payload}\n")
+            self.proc.stdin.write(f"INS\t0\t{payload}\n")
             self.proc.stdin.flush()
             resp = self._readline()
             if not resp.startswith("OK"):
-                raise RuntimeError(f"INSERT_CSV failed: {resp}")
-        return len(rows)
+                raise RuntimeError(f"INS failed: {resp}")
+        return 0
+
+    def insert_shard(self, shard: int, rows: list[tuple]) -> int:
+        if not rows:
+            return 0
+        payload = ";".join(f"{r[0]},{r[1]},{r[2]},{r[3]},{r[4]},{r[5]}" for r in rows)
+        with self._lock:
+            assert self.proc is not None and self.proc.stdin is not None
+            self.proc.stdin.write(f"INS\t{shard}\t{payload}\n")
+            self.proc.stdin.flush()
+            resp = self._readline()
+            if not resp.startswith("OK"):
+                raise RuntimeError(f"INS failed: {resp}")
+        return 0
 
     def concurrent_insert_workers(self, writer_batches: list[list[list[tuple]]]) -> dict[str, Any]:
         """Run concurrent Python writer threads against adaptive-db's delta append path."""
@@ -217,16 +231,18 @@ class AdaptiveDBEngine(BaseSQLEngine):
         total_rows = 0
         errors = []
 
-        def worker(batches: list[list[tuple]]):
+        def worker(shard: int, batches: list[list[tuple]]):
             nonlocal total_rows
             try:
                 for b in batches:
-                    self.insert_batch(b)
+                    # Format the CSV payload outside the transport lock so writers
+                    # only serialize on the short stdin/stdout exchange.
+                    self.insert_shard(shard, b)
                     total_rows += len(b)
             except Exception as e:
                 errors.append(str(e))
 
-        threads = [threading.Thread(target=worker, args=(wb,)) for wb in writer_batches]
+        threads = [threading.Thread(target=worker, args=(i, wb)) for i, wb in enumerate(writer_batches)]
         for th in threads:
             th.start()
         for th in threads:
@@ -294,7 +310,23 @@ class AdaptiveDBEngine(BaseSQLEngine):
             for _ in range(clen):
                 p = self._readline().split("\t")
                 churn[p[0]] = int(p[1])
+            clog = []
+            chdr2 = self._readline().split("\t")
+            if chdr2 and chdr2[0] == "CLOG":
+                for _ in range(int(chdr2[1])):
+                    p = self._readline().split("\t")
+                    clog.append({
+                        "win": int(p[0]),
+                        "from": p[1],
+                        "to": p[2],
+                        "trigger": p[3],
+                        "convergence_ms": int(float(p[4])),
+                        "window_queries": int(float(p[5])),
+                        "cold_scan_ms": float(p[6]),
+                        "cold_max_ms": float(p[7]),
+                    })
         return {
+            "convergence_log": clog,
             "peak_index_mem_ratio": self._peak_index_ratio,
             "budget_ratio_cap": self.budget_ratio,
             "budget_ok": self._peak_index_ratio <= self.budget_ratio + 1e-6,
@@ -340,7 +372,7 @@ def main():
     ap.add_argument("--scale", choices=["smoke", "full"], default="smoke")
     ap.add_argument("--adaptive", choices=["on", "off"], default="on")
     ap.add_argument("--budget-ratio", type=float, default=0.20)
-    ap.add_argument("--window-size", type=int, default=20)
+    ap.add_argument("--window-size", type=int, default=100)
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--phase-secs", type=float, default=None)

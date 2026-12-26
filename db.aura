@@ -1,7 +1,7 @@
 ; db.aura — public adaptive-db API
 ; (require "db" all:)
 
-(export db-open db-insert db-insert-cols! db-insert-batch-cols! db-insert-csv! db-load-csv! db-native-enabled? db-query db-query-topk db-query-topk-tsv db-fast-pk-tsv db-fast-tenant-ts-tsv db-fast-incident-tsv db-fast-agg-status db-fast-tag-status-tsv db-fast-count-status-amt db-native-cat db-sync-native-stats! db-sync-native-window! db-count db-agg-status db-query-generic db-query-indexed-fast
+(export db-open db-insert db-insert-cols! db-insert-batch-cols! db-insert-csv! db-load-csv! db-native-enabled? db-query db-query-topk db-query-topk-tsv db-fast-pk-tsv db-fast-tenant-ts-tsv db-fast-incident-tsv db-fast-agg-status db-fast-tag-status-tsv db-fast-count-status-amt db-native-cat db-sync-native-stats! db-sync-native-window! db-insert-csv-shard! db-merge-shards! db-sync-delta-meta! db-convergence-log db-count db-agg-status db-query-generic db-query-indexed-fast
         db-snapshot db-close
         db-scan-all db-scan-all-pred db-stats db-catalog
         db-row-count db-freeze-delta!
@@ -195,6 +195,8 @@
   (+ seg-bytes (* (delta-len (catalog-delta cat)) 48)))
 
 (define (db-freeze-delta! db)
+  (db-sync-delta-meta! db)
+  (db-merge-shards! db)
   (define cat (hash-ref db "catalog"))
   (define delta (catalog-delta cat))
   (define n (delta-len delta))
@@ -217,13 +219,19 @@
     (define cnts (hash-ref db "_counts"))
     (vector-set! cnts 4 (+ (vector-ref cnts 4) 1))
     (db-publish! db new-cat)
-    ;; Auto-enqueue any desired local indexes on the newly frozen segment
+    ;; Auto-build any desired local indexes on the newly frozen segment
+    ;; (Native C11 index build takes <0.5ms per 64K segment; run synchronously to avoid
+    ;; concurrent fiber mutation races with Aura's MutationBoundaryGuard.)
     (define desired (hash-ref db "_desired_indexes"))
     (define b (hash-ref db "_builder"))
+    (define use-sync (adb-native-enabled?))
     (let loop ((ks (hash-keys desired)))
       (when (not (null? ks))
         (let ((spec (hash-ref desired (car ks))))
-          (builder-enqueue! b seg (car spec) (cdr spec)))
+          (if use-sync
+              (let ((idx (local-index-build seg (car spec) (cdr spec))))
+                (builder-publish-index! seg (car spec) (cdr spec) idx))
+              (builder-enqueue! b seg (car spec) (cdr spec))))
         (loop (cdr ks)))))
   db)
 
@@ -357,16 +365,57 @@
 (define (db-query-indexed-fast db pred)
   (db-query-generic db pred))
 
+;; Pure read-only bounded shadow verifier for mutate:rebind: checks up to 16 matching rows
+;; without mutating counters/observer or re-entering db-tick-adaptive! (safe inside try).
+(define (db-query-shadow-sample db pred)
+  (define cat (hash-ref db "catalog"))
+  (define segs (reverse (catalog-segments cat)))
+  (define delta (catalog-delta cat))
+  (define results '())
+  (define got 0)
+  (define k 16)
+  (define (collect r)
+    (when (< got k)
+      (set! results (cons r results))
+      (set! got (+ got 1))))
+  (cond
+    ((and (pair? pred) (eq? (car pred) 'pk))
+     (define target (car (cdr pred)))
+     (define dr (delta-find-pk delta target))
+     (if dr
+         (collect dr)
+         (let loop ((ss segs))
+           (when (and (not (null? ss)) (< got 1))
+             (define seg (car ss))
+             (when (not (zonemap-exclude? (segment-zonemap seg) pred))
+               (define r (segment-find-pk seg target))
+               (when r (collect r)))
+             (loop (cdr ss))))))
+    (else
+     (when (and (> (delta-len delta) 0) (< got k))
+       (delta-scan delta pred collect))
+     (let loop ((ss segs))
+       (when (and (not (null? ss)) (< got k))
+         (define seg (car ss))
+         (when (not (zonemap-exclude? (segment-zonemap seg) pred))
+           (when (adb-native-enabled?) (adb-set-scan-limit! (- k got) #t))
+           (define idx-sc (segment-query-indexed seg pred collect))
+           (when (not idx-sc) (segment-scan seg pred collect))
+           (when (adb-native-enabled?) (adb-set-scan-limit! #f #f)))
+         (loop (cdr ss))))))
+  (reverse results))
+
 (define (db-tick-adaptive! db)
+  (db-wait-index-builder! db)
   (decider-step! (hash-ref db "_decider")
                  (hash-ref db "_observer")
                  (hash-ref db "_specializer")
                  db
-                 db-build-index
+                 (if (adb-native-enabled?) db-build-index-sync db-build-index)
                  db-want-index!
                  db-wait-index-builder!
-                 db-query-generic
-                 db-query-indexed-fast))
+                 db-query-shadow-sample
+                 db-query-shadow-sample))
 
 ;; Top-K pushed-down query: returns at most k matching rows ordered by segment chronology
 ;; (desc? = #t scans newest segments & delta first; desc? = #f scans oldest segments first).
@@ -768,29 +817,92 @@
         (vector-set! cnts 6 (+ (vector-ref cnts 6) (adb-cat-take-cum-stat! ncat 3)))
         (vector-set! cnts 1 (+ (vector-ref cnts 1) (adb-cat-take-cum-stat! ncat 4)))))))
 
+(define (tpl-pred tpl a0 a1 a2 tag)
+  (cond
+    ((= tpl 1) (list 'pk a0))
+    ((= tpl 2) (list 'and (list 'eq "tenant_id" a0) (list 'range "ts" a1 a2)))
+    ((= tpl 3) (list 'and (list 'eq "tenant_id" a0) (list 'eq "status" a1) (list 'eq "tag" tag) (list 'ge "ts" a2)))
+    ((= tpl 4) (list 'and (list 'range "ts" a0 a1) (list 'ge "amount" a2)))
+    ((= tpl 5) (list 'and (list 'eq "tag" tag) (list 'eq "status" a0)))
+    ((= tpl 6) (list 'and (list 'eq "status" a0) (list 'range "amount" a1 a2)))
+    (else 'true)))
+
 (define (db-sync-native-window! db)
   (db-sync-native-stats! db)
   (let ((ncat (hash-ref db "_native_cat" #f)))
     (when (and ncat (hash-ref db "_adaptive"))
       (let* ((tpl (adb-cat-take-win-top! ncat))
-             (cnt (adb-cat-last-win-cnt))
              (hsid (adb-cat-win-hot-sid ncat))
-             (obs (hash-ref db "_observer")))
-        (when (and (> tpl 0) (> cnt 0))
-          (let* ((a0 (adb-cat-sample-arg ncat 0))
-                 (a1 (adb-cat-sample-arg ncat 1))
-                 (a2 (adb-cat-sample-arg ncat 2))
-                 (tag (adb-cat-sample-tag ncat))
-                 (pred (cond
-                         ((= tpl 1) (list 'pk a0))
-                         ((= tpl 2) (list 'and (list 'eq "tenant_id" a0) (list 'range "ts" a1 a2)))
-                         ((= tpl 3) (list 'and (list 'eq "tenant_id" a0) (list 'eq "status" a1) (list 'eq "tag" tag) (list 'ge "ts" a2)))
-                         ((= tpl 4) (list 'and (list 'range "ts" a0 a1) (list 'ge "amount" a2)))
-                         ((= tpl 5) (list 'and (list 'eq "tag" tag) (list 'eq "status" a0)))
-                         ((= tpl 6) (list 'and (list 'eq "status" a0) (list 'range "amount" a1 a2)))
-                         (else 'true))))
-            (let loop ((k 0))
-              (when (< k cnt)
-                (observer-record-query! obs pred 1000 #f (if (> hsid 0) hsid #f))
-                (loop (+ k 1))))))
+             (obs (hash-ref db "_observer"))
+             (scan-us (adb-cat-snap-scan-us ncat))
+             (max-us (adb-cat-take-max-query-us ncat))
+             (trigger (adb-cat-last-trigger ncat)))
+        ;; Replay every template of the closed native window (indexed and unindexed)
+        ;; so the Aura observer sees the true workload mix, not only the hottest
+        ;; unindexed minority shape.
+        (let tloop ((t 1))
+          (when (<= t 6)
+            (let* ((tot (adb-cat-snap-tot ncat t))
+                   (un (adb-cat-snap-unidx ncat t))
+                   (pred (tpl-pred t (adb-cat-tpl-sample-arg ncat t 0)
+                                   (adb-cat-tpl-sample-arg ncat t 1)
+                                   (adb-cat-tpl-sample-arg ncat t 2)
+                                   (adb-cat-tpl-sample-tag ncat t))))
+              (let loop ((k 0))
+                (when (< k tot)
+                  (observer-record-query! obs pred 1000 (< k (- tot un)) (if (> hsid 0) hsid #f))
+                  (loop (+ k 1)))))
+            (tloop (+ t 1))))
+        (observer-add-scan-us! obs scan-us)
+        (when (= trigger 2) (observer-mark-time-trigger! obs))
+        (let ((dec (hash-ref db "_decider")))
+          (decider-note-cold-max! dec max-us))
         (db-tick-adaptive! db)))))
+
+;; v2-4: append a CSV batch from writer `shard` into that writer's staging shard,
+;; then merge it into the shared delta (fine-grained per-writer buffering).
+(define (db-insert-csv-shard! db shard csv-str)
+  (define delta (hash-ref db "_delta"))
+  (define dh (delta-native-handle delta))
+  (if (not dh)
+      (db-insert-csv! db csv-str)
+      (begin
+        (when (>= (vector-ref delta 0) SEGMENT-ROWS)
+          (db-freeze-delta! db)
+          (set! delta (hash-ref db "_delta"))
+          (set! dh (delta-native-handle delta)))
+        (define added (adb-delta-push-csv-shard! dh shard csv-str))
+        (when (> added 0)
+          (define meta (adb-seg-meta dh))
+          (vector-set! delta 0 (vector-ref meta 0))
+          (vector-set! delta 8 (vector-ref meta 1)))
+        (define cnts (hash-ref db "_counts"))
+        (vector-set! cnts 3 (+ (vector-ref cnts 3) added))
+        (when (>= (vector-ref delta 0) SEGMENT-ROWS)
+          (db-freeze-delta! db))
+        added)))
+
+(define (db-merge-shards! db)
+  (define delta (hash-ref db "_delta"))
+  (define dh (delta-native-handle delta))
+  (if dh
+      (let ((m (adb-delta-merge-shards! dh)))
+        (when (> m 0)
+          (define meta (adb-seg-meta dh))
+          (vector-set! delta 0 (vector-ref meta 0))
+          (vector-set! delta 8 (vector-ref meta 1)))
+        m)
+      0))
+
+(define (db-convergence-log db)
+  (decider-convergence-log (hash-ref db "_decider")))
+
+;; Fast-path INS updates the native delta only. Refresh the Aura delta length
+;; before anything that reads delta-len (stats, freeze, Aura scans).
+(define (db-sync-delta-meta! db)
+  (define delta (hash-ref db "_delta"))
+  (define dh (delta-native-handle delta))
+  (when dh
+    (define meta (adb-seg-meta dh))
+    (vector-set! delta 0 (vector-ref meta 0))
+    (vector-set! delta 8 (vector-ref meta 1))))

@@ -86,19 +86,21 @@
       (begin
         (define old-body (vector-ref sp 1))
         (define ref-out (if sample-pred (generic-fn db sample-pred) #f))
+        ;; Note: do NOT wrap mutate:rebind in (try ...): Aura's MutationBoundaryGuard
+        ;; checks evaluator_has_panic_checkpoint_probe() / panic_residual_ok on exit,
+        ;; so calling mutate:rebind inside an active (try ...) fails the densify
+        ;; consistency contract and latches concurrency-health:densify-fail.
+        (define rebound (mutate :rebind "adaptive-route-query" new-body reason))
         (define ok
-          (try
-            (let ((rebound (mutate :rebind "adaptive-route-query" new-body reason)))
-              (if (equal? rebound #t)
-                  (begin
-                    (eval-current)
-                    ;; Shadow verification before accepting the rebind
-                    (if sample-pred
-                        (let ((cand-out (adaptive-route-query db sample-pred observer-pred-signature generic-fn fast-fn)))
-                          (equal? cand-out ref-out))
-                        #t))
-                  #f))
-            (catch (e) #f)))
+          (if (equal? rebound #t)
+              (begin
+                (eval-current)
+                ;; Shadow verification before accepting the rebind
+                (if sample-pred
+                    (let ((cand-out (adaptive-route-query db sample-pred observer-pred-signature generic-fn fast-fn)))
+                      (equal? cand-out ref-out))
+                    #t))
+              #f))
         (if ok
             (begin
               (vector-set! sp 2 old-body)
@@ -110,10 +112,7 @@
               #t)
             (begin
               (vector-set! sp 5 (+ (vector-ref sp 5) 1))
-              (try
-                (begin
-                  (mutate :rebind "adaptive-route-query" old-body "shadow-reject-rollback")
-                  (eval-current))
-                (catch (e) #f))
+              (when (equal? (mutate :rebind "adaptive-route-query" old-body "shadow-reject-rollback") #t)
+                (eval-current))
               (sp-log! sp "reject" sig (string-append "shadow-mismatch-or-error:" reason))
               #f)))))

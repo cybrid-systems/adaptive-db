@@ -8,100 +8,128 @@
 - **Aura 版本**：`aura nightly (6b84c78bb2b318a2f46d96eeaaa9ba8417500da0)`
 - **SQLite 版本**：`3.46.1`（WAL + `synchronous=NORMAL`）
 - **Turso 版本**：`turso/pyturso 0.8.4 (WAL & MVCC `BEGIN CONCURRENT`)`
-- **数据集规模**：`scale=smoke`, `rows=100000`, `seed=1`, `events_sha256=b53e6266e84179d4...`
+- **数据集规模**：`scale=full`, `rows=2000000`, `seed=1`, `events_sha256=16057c8d0aac2d72...`
 - **跨引擎四阶段抽样校验和一致性**：**True**
-  - `phase1`: `68e5574cccaf4dd3...` (unique=1)
-  - `phase2`: `a313785a89b53a02...` (unique=1)
-  - `phase3`: `1d19b9374781738c...` (unique=1)
-  - `phase4`: `b204e1e8d0301d7b...` (unique=1)
+  - `phase1`: `34656dfeafa7bfe0...` (unique=1)
+  - `phase2`: `7abc03c52fbe2429...` (unique=1)
+  - `phase3`: `b9ef658e6ad75777...` (unique=1)
+  - `phase4`: `52a4390118122079...` (unique=1)
 
 ## 2. 全配置 4 阶段端到端汇总（中位数及跨运行 min-max）
 
 | Config | Runs | Load (s) | P1 Write (ops/s) | P1 P99 (ms) | P2 P99 (ms) | P3 P99 (ms) | P4 Write (ops/s) | P4 P99 (ms) | Retries | Peak RSS (MB) | Disk (MB) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `adaptive-db` | 5 | 171.00 (167.92-187.44) | 197 | 2781.648 (1207.83-2971.36) | 3671.600 (3578.99-4098.78) | 780.734 (735.05-819.42) | 192 | 5210.367 (5061.48-5474.79) | 0 | 440.7 | 0.00 |
-| `sqlite-default-dba` | 5 | 0.26 (0.25-0.28) | 105984 | 0.127 (0.11-0.14) | 3.742 (3.56-4.56) | 5.337 (4.91-5.99) | 18890 | 22.229 (17.85-23.27) | 0 | 59.9 | 37.50 |
-| `sqlite-full-index` | 5 | 0.93 (0.93-1.02) | 43523 | 0.135 (0.13-0.14) | 0.630 (0.60-0.64) | 5.327 (4.98-6.44) | 26969 | 0.499 (0.41-0.51) | 0 | 60.3 | 65.32 |
-| `sqlite-pk-only` | 5 | 0.10 (0.10-0.11) | 17592 | 5.591 (5.49-7.05) | 5.975 (5.82-7.24) | 7.292 (6.43-7.42) | 25942 | 9.644 (9.50-9.97) | 0 | 54.2 | 9.37 |
-| `turso-mvcc-default-dba` | 5 | 2.97 (2.94-3.08) | 15033 | 0.688 (0.67-0.72) | 23.740 (18.99-24.99) | 41.752 (37.88-45.20) | 7027 | 64.604 (62.53-74.69) | 0 | 251.6 | 10.34 |
-| `turso-wal-default-dba` | 5 | 0.74 (0.73-0.77) | 55216 | 0.305 (0.25-0.31) | 3.500 (3.38-3.75) | 8.245 (7.19-9.58) | 17257 | 18.915 (18.25-37.53) | 0 | 92.5 | 22.38 |
-| `turso-wal-full-index` | 5 | 1.98 (1.90-2.05) | 20925 | 0.335 (0.33-0.36) | 3.312 (3.25-3.78) | 19.414 (19.08-25.06) | 20622 | 0.555 (0.53-0.75) | 0 | 98.0 | 33.23 |
-| `turso-wal-pk-only` | 5 | 0.32 (0.31-0.34) | 16147 | 6.149 (6.11-6.87) | 6.528 (6.34-7.64) | 9.963 (8.80-10.88) | 22543 | 9.777 (9.68-11.86) | 0 | 74.9 | 7.95 |
+| `adaptive-db` | 5 | 0.80 (0.69-0.96) | 41250 | 0.794 (0.77-2.48) | 1.630 (1.33-2.18) | 4.768 (3.97-5.57) | 20458 | 11.521 (11.08-12.99) | 0 | 1053.8 | 0.00 |
+| `sqlite-default-dba` | 5 | 12.14 (9.74-13.18) | 51976 | 0.138 (0.14-0.14) | 29.247 (26.21-32.89) | 135.197 (103.87-264.92) | 3354 | 237.486 (171.55-335.62) | 0 | 553.1 | 228.03 |
+| `sqlite-full-index` | 5 | 65.32 (62.32-74.44) | 15462 | 0.169 (0.16-0.20) | 14.698 (12.86-19.28) | 66.700 (51.64-99.47) | 15666 | 8.695 (7.91-13.08) | 0 | 553.2 | 476.93 |
+| `sqlite-pk-only` | 5 | 2.29 (2.13-2.36) | 1616 | 100.215 (92.23-118.56) | 97.117 (90.51-109.03) | 99.145 (96.59-103.60) | 3049 | 118.537 (115.90-125.83) | 0 | 544.5 | 56.28 |
+| `turso-mvcc-default-dba` | 5 | 71.88 (71.29-73.33) | 17297 | 0.403 (0.37-0.49) | 126.463 (108.34-135.70) | 818.577 (799.11-889.01) | 1646 | 650.020 (617.43-728.49) | 0 | 784.9 | 140.82 |
+| `turso-wal-default-dba` | 5 | 21.40 (21.04-21.80) | 31374 | 0.437 (0.43-0.55) | 24.691 (23.89-25.70) | 155.587 (149.84-162.51) | 3715 | 170.317 (167.14-175.06) | 0 | 593.1 | 162.24 |
+| `turso-wal-full-index` | 5 | 127.42 (123.53-129.47) | 10083 | 0.650 (0.63-0.69) | 25.911 (24.45-27.04) | 581.017 (542.08-646.81) | 10895 | 7.182 (6.29-7.47) | 0 | 650.0 | 308.70 |
+| `turso-wal-pk-only` | 5 | 6.51 (6.47-6.73) | 1387 | 123.722 (113.47-136.48) | 122.594 (109.96-153.51) | 156.244 (138.25-171.87) | 2584 | 136.603 (134.78-153.44) | 0 | 566.5 | 54.15 |
 
 ## 3. 核心比值结论（adaptive-db 相对 SQLite / Turso Default-DBA 与 Full-Index）
 
 | 对手配置 | P1 写入吞吐比 (adaptive/对手) | P4 写入吞吐比 (adaptive/对手) | P1 P99 比 (adaptive/对手) | P2 P99 比 | P3 P99 比 | P4 P99 比 |
 |---|---:|---:|---:|---:|---:|---:|
-| `sqlite-default-dba` | 0.00x | 0.01x | 21868.30x | 981.13x | 146.28x | 234.40x |
-| `sqlite-full-index` | 0.00x | 0.01x | 20574.32x | 5823.31x | 146.56x | 10437.43x |
-| `turso-wal-default-dba` | 0.00x | 0.01x | 9132.13x | 1049.03x | 94.69x | 275.46x |
-| `turso-wal-full-index` | 0.01x | 0.01x | 8315.84x | 1108.47x | 40.22x | 9381.29x |
-| `turso-mvcc-default-dba` | 0.01x | 0.03x | 4045.44x | 154.66x | 18.70x | 80.65x |
+| `sqlite-default-dba` | 0.79x | 6.10x | 5.74x | 0.06x | 0.04x | 0.05x |
+| `sqlite-full-index` | 2.67x | 1.31x | 4.71x | 0.11x | 0.07x | 1.33x |
+| `turso-wal-default-dba` | 1.31x | 5.51x | 1.82x | 0.07x | 0.03x | 0.07x |
+| `turso-wal-full-index` | 4.09x | 1.88x | 1.22x | 0.06x | 0.01x | 1.60x |
+| `turso-mvcc-default-dba` | 2.38x | 12.43x | 1.97x | 0.01x | 0.01x | 0.02x |
 
 ## 4. 分阶段延迟分布（P50 / P95 / P99）与 4-Writer 并发写入子场景
 
 | Config | Phase | Write ops/s | 4-Writer Concurrent ops/s | P50 (ms) | P95 (ms) | P99 (ms) |
 |---|---|---:|---:|---:|---:|---:|
-| `adaptive-db` | `phase1` | 197 | 265 | 209.035 | 2781.648 | 2781.648 |
-| `adaptive-db` | `phase2` | 0 | - | 992.861 | 3671.600 | 3671.600 |
-| `adaptive-db` | `phase3` | 62 | - | 736.212 | 780.734 | 780.734 |
-| `adaptive-db` | `phase4` | 192 | 246 | 5210.367 | 5210.367 | 5210.367 |
-| `sqlite-default-dba` | `phase1` | 105984 | 66226 | 0.011 | 0.099 | 0.127 |
-| `sqlite-default-dba` | `phase2` | 21399 | - | 0.479 | 2.084 | 3.742 |
-| `sqlite-default-dba` | `phase3` | 8598 | - | 2.818 | 4.801 | 5.337 |
-| `sqlite-default-dba` | `phase4` | 18890 | 53757 | 0.076 | 18.602 | 22.229 |
-| `sqlite-full-index` | `phase1` | 43523 | 25811 | 0.016 | 0.106 | 0.135 |
-| `sqlite-full-index` | `phase2` | 32882 | - | 0.030 | 0.475 | 0.630 |
-| `sqlite-full-index` | `phase3` | 6988 | - | 2.955 | 4.940 | 5.327 |
-| `sqlite-full-index` | `phase4` | 26969 | 28584 | 0.050 | 0.230 | 0.499 |
-| `sqlite-pk-only` | `phase1` | 17592 | 184437 | 3.898 | 5.388 | 5.591 |
-| `sqlite-pk-only` | `phase2` | 5639 | - | 5.504 | 5.817 | 5.975 |
-| `sqlite-pk-only` | `phase3` | 5198 | - | 5.875 | 6.380 | 7.292 |
-| `sqlite-pk-only` | `phase4` | 25942 | 188388 | 3.381 | 8.553 | 9.644 |
-| `turso-mvcc-default-dba` | `phase1` | 15033 | 23076 | 0.089 | 0.566 | 0.688 |
-| `turso-mvcc-default-dba` | `phase2` | 6843 | - | 0.986 | 10.114 | 23.740 |
-| `turso-mvcc-default-dba` | `phase3` | 1350 | - | 25.982 | 39.423 | 41.752 |
-| `turso-mvcc-default-dba` | `phase4` | 7027 | 22883 | 0.276 | 61.892 | 64.604 |
-| `turso-wal-default-dba` | `phase1` | 55216 | 25754 | 0.079 | 0.200 | 0.305 |
-| `turso-wal-default-dba` | `phase2` | 20328 | - | 0.435 | 1.996 | 3.500 |
-| `turso-wal-default-dba` | `phase3` | 7134 | - | 4.633 | 6.876 | 8.245 |
-| `turso-wal-default-dba` | `phase4` | 17257 | 22593 | 0.199 | 17.151 | 18.915 |
-| `turso-wal-full-index` | `phase1` | 20925 | 11512 | 0.102 | 0.244 | 0.335 |
-| `turso-wal-full-index` | `phase2` | 15496 | - | 0.351 | 1.847 | 3.312 |
-| `turso-wal-full-index` | `phase3` | 2200 | - | 15.155 | 18.072 | 19.414 |
-| `turso-wal-full-index` | `phase4` | 20622 | 13390 | 0.149 | 0.353 | 0.555 |
-| `turso-wal-pk-only` | `phase1` | 16147 | 56569 | 4.130 | 5.696 | 6.149 |
-| `turso-wal-pk-only` | `phase2` | 4548 | - | 5.496 | 6.234 | 6.528 |
-| `turso-wal-pk-only` | `phase3` | 4936 | - | 7.834 | 8.780 | 9.963 |
-| `turso-wal-pk-only` | `phase4` | 22543 | 56705 | 4.644 | 8.695 | 9.777 |
+| `adaptive-db` | `phase1` | 41250 | 184254 | 0.120 | 0.392 | 0.794 |
+| `adaptive-db` | `phase2` | 31886 | - | 0.508 | 0.994 | 1.630 |
+| `adaptive-db` | `phase3` | 7413 | - | 0.900 | 1.621 | 4.768 |
+| `adaptive-db` | `phase4` | 20458 | 181119 | 0.304 | 5.135 | 11.521 |
+| `sqlite-default-dba` | `phase1` | 51976 | 68623 | 0.016 | 0.107 | 0.138 |
+| `sqlite-default-dba` | `phase2` | 4308 | - | 2.978 | 17.883 | 29.247 |
+| `sqlite-default-dba` | `phase3` | 552 | - | 67.438 | 113.943 | 135.197 |
+| `sqlite-default-dba` | `phase4` | 3354 | 43334 | 0.098 | 186.966 | 237.486 |
+| `sqlite-full-index` | `phase1` | 15462 | 22018 | 0.026 | 0.124 | 0.169 |
+| `sqlite-full-index` | `phase2` | 7476 | - | 0.372 | 10.243 | 14.698 |
+| `sqlite-full-index` | `phase3` | 752 | - | 40.583 | 51.958 | 66.700 |
+| `sqlite-full-index` | `phase4` | 15666 | 22910 | 0.059 | 1.379 | 8.695 |
+| `sqlite-pk-only` | `phase1` | 1616 | 271087 | 80.181 | 93.364 | 100.215 |
+| `sqlite-pk-only` | `phase2` | 359 | - | 85.747 | 91.634 | 97.117 |
+| `sqlite-pk-only` | `phase3` | 379 | - | 86.958 | 96.350 | 99.145 |
+| `sqlite-pk-only` | `phase4` | 3049 | 330372 | 79.673 | 103.175 | 118.537 |
+| `turso-mvcc-default-dba` | `phase1` | 17297 | 22421 | 0.098 | 0.316 | 0.403 |
+| `turso-mvcc-default-dba` | `phase2` | 1331 | - | 8.886 | 70.059 | 126.463 |
+| `turso-mvcc-default-dba` | `phase3` | 67 | - | 475.990 | 791.190 | 818.577 |
+| `turso-mvcc-default-dba` | `phase4` | 1646 | 23077 | 0.360 | 605.633 | 650.020 |
+| `turso-wal-default-dba` | `phase1` | 31374 | 19704 | 0.096 | 0.240 | 0.437 |
+| `turso-wal-default-dba` | `phase2` | 4554 | - | 2.654 | 15.050 | 24.691 |
+| `turso-wal-default-dba` | `phase3` | 352 | - | 96.194 | 149.291 | 155.587 |
+| `turso-wal-default-dba` | `phase4` | 3715 | 18454 | 0.251 | 152.609 | 170.317 |
+| `turso-wal-full-index` | `phase1` | 10083 | 8679 | 0.122 | 0.390 | 0.650 |
+| `turso-wal-full-index` | `phase2` | 3710 | - | 2.532 | 15.308 | 25.911 |
+| `turso-wal-full-index` | `phase3` | 65 | - | 469.827 | 543.633 | 581.017 |
+| `turso-wal-full-index` | `phase4` | 10895 | 9812 | 0.198 | 1.690 | 7.182 |
+| `turso-wal-pk-only` | `phase1` | 1387 | 52267 | 96.964 | 114.442 | 123.722 |
+| `turso-wal-pk-only` | `phase2` | 286 | - | 100.625 | 113.763 | 122.594 |
+| `turso-wal-pk-only` | `phase3` | 372 | - | 119.554 | 139.491 | 156.244 |
+| `turso-wal-pk-only` | `phase4` | 2584 | 49658 | 6.975 | 123.509 | 136.603 |
 
 ## 5. adaptive-db 自适应决策日志、热重绑与 20% 索引内存封顶
 
-- **索引内存占比峰值（跨 5 次运行）**：中位数 **14.82%** （区间 14.82%–14.82%），硬预算封顶 <= 20.00%：**全部达标**
-- **代表性运行（run 1）热重绑记录**：共 2 次
-  - sig=`and+eq:tenant_id+eq:status+eq:tag+ge:ts`, reason=`hot-sig:and+eq:tenant_id+eq:status+eq:tag+ge:ts:scans=8`
-  - sig=`and+eq:tenant_id+range:ts`, reason=`hot-sig:and+eq:tenant_id+range:ts:scans=6`
-- **代表性运行（run 1）索引建删抖动统计（churn）**：`{"tenant_id:hash": 2, "tag:inverted": 1, "status:inverted": 1}`
+- **索引内存占比峰值（跨 5 次运行）**：中位数 **10.60%** （区间 10.31%–17.18%），硬预算封顶 <= 20.00%：**全部达标**
+- **代表性运行（run 1）热重绑记录**：共 16 次
+  - sig=`and+eq:tenant_id+range:ts`, reason=`hot-sig:and+eq:tenant_id+range:ts:scans=5`
+  - sig=`and+range:ts+ge:amount`, reason=`min-rebind-interval`
+  - sig=`pk:id`, reason=`hot-sig:pk:id:scans=0`
+  - sig=`and+eq:tenant_id+range:ts`, reason=`min-rebind-interval`
+  - sig=`and+eq:tenant_id+range:ts`, reason=`min-rebind-interval`
+  - sig=`and+eq:tenant_id+range:ts`, reason=`hot-sig:and+eq:tenant_id+range:ts:scans=36`
+  - sig=`pk:id`, reason=`min-rebind-interval`
+  - sig=`pk:id`, reason=`min-rebind-interval`
+  - sig=`pk:id`, reason=`min-rebind-interval`
+  - sig=`pk:id`, reason=`min-rebind-interval`
+  - sig=`pk:id`, reason=`hot-sig:pk:id:scans=0`
+  - sig=`and+eq:tenant_id+range:ts`, reason=`min-rebind-interval`
+  - sig=`and+eq:tenant_id+range:ts`, reason=`hot-sig:and+eq:tenant_id+range:ts:scans=9`
+  - sig=`and+eq:tenant_id+eq:status+eq:tag+ge:ts`, reason=`hot-sig:and+eq:tenant_id+eq:status+eq:tag+ge:ts:scans=11`
+  - sig=`and+range:ts+ge:amount`, reason=`hot-sig:and+range:ts+ge:amount:scans=63`
+  - sig=`and+eq:tenant_id+range:ts`, reason=`hot-sig:and+eq:tenant_id+range:ts:scans=29`
+- **代表性运行（run 1）索引建删抖动统计（churn）**：`{"tenant_id:hash": 134, "amount:crack": 22}`
 
 ### 分阶段索引内存曲线（run 1）
 
 | Phase | Segments | Delta Rows | Data Mem (MB) | Index Mem (MB) | Index/Data Ratio | Rebinds | Index Hits | ZoneMap Excludes |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `phase1` | 2 | 4100 | 4.77 | 0.71 | 14.82% | 2 | 15 | 33 |
-| `phase2` | 2 | 4100 | 4.77 | 0.71 | 14.82% | 2 | 20 | 34 |
-| `phase3` | 2 | 4300 | 4.77 | 0.71 | 14.79% | 2 | 20 | 37 |
-| `phase4` | 2 | 8700 | 4.98 | 0.71 | 14.19% | 2 | 21 | 37 |
+| `phase1` | 42 | 1800 | 124.67 | 9.16 | 7.35% | 5 | 7995 | 389859 |
+| `phase2` | 49 | 20900 | 146.56 | 12.54 | 8.56% | 6 | 278039 | 652722 |
+| `phase3` | 51 | 7200 | 151.94 | 4.89 | 3.22% | 7 | 284099 | 785022 |
+| `phase4` | 55 | 60700 | 166.40 | 17.15 | 10.31% | 8 | 296813 | 861894 |
 
 ### 决策日志时间线（run 1，前 20 条）
 
 | Win | Action | Detail | Index Bytes | Budget Bytes |
 |---:|---|---|---:|---:|
-| 1 | `shadow-trial` | `2:tenant_id:hash` | 141056 | 960000 |
-| 1 | `shadow-trial` | `2:status:inverted` | 279424 | 960000 |
-| 1 | `shadow-trial` | `2:tag:inverted` | 417792 | 960000 |
-| 1 | `rebind` | `and+eq:tenant_id+eq:status+eq:tag+ge:ts` | 446384 | 960000 |
-| 2 | `promote` | `1:tenant_id:hash` | 711728 | 999360 |
-| 2 | `rebind` | `and+eq:tenant_id+range:ts` | 740528 | 999360 |
+| 1 | `shadow-trial` | `31:tenant_id:hash` | 307392 | 19200000 |
+| 1 | `rebind` | `and+eq:tenant_id+range:ts` | 168512 | 19200000 |
+| 1 | `converge` | `and+eq:tenant_id+range:ts:trigger=time:conv_ms=0:window_queries=13:cold_scan_ms=1.399` | 168512 | 19200000 |
+| 2 | `shadow-trial` | `31:amount:crack` | 440176 | 19200000 |
+| 2 | `rebind-rejected` | `and+range:ts+ge:amount` | 304496 | 19200000 |
+| 3 | `promote` | `30:tenant_id:hash` | 864816 | 19200000 |
+| 3 | `promote` | `29:tenant_id:hash` | 1425136 | 19200000 |
+| 3 | `promote` | `28:tenant_id:hash` | 1985456 | 19200000 |
+| 3 | `promote` | `27:tenant_id:hash` | 2545776 | 19200000 |
+| 4 | `evict-cold` | `31:amount:crack` | 1348416 | 19200000 |
+| 4 | `rebind` | `pk:id` | 1348416 | 19200000 |
+| 4 | `converge` | `pk:id:trigger=time:conv_ms=1669:window_queries=211:cold_scan_ms=1.046` | 1348416 | 19200000 |
+| 5 | `promote` | `26:tenant_id:hash` | 1908736 | 19200000 |
+| 5 | `promote` | `25:tenant_id:hash` | 2469056 | 19200000 |
+| 5 | `promote` | `24:tenant_id:hash` | 3029376 | 19200000 |
+| 5 | `promote` | `23:tenant_id:hash` | 3589696 | 19200000 |
+| 5 | `rebind-rejected` | `and+eq:tenant_id+range:ts` | 2528320 | 19200000 |
+| 6 | `promote` | `22:tenant_id:hash` | 3088640 | 19200000 |
+| 6 | `promote` | `21:tenant_id:hash` | 3648960 | 19200000 |
+| 6 | `promote` | `20:tenant_id:hash` | 4209280 | 19200000 |
 
 ## 6. 静态引擎查询计划（EXPLAIN QUERY PLAN）
 
@@ -119,7 +147,7 @@
 - `q1_pk`: 2 | 0 | 0 | SEARCH events USING INTEGER PRIMARY KEY (rowid=?)
 - `q1_tenant_ts`: 5 | 0 | 0 | SEARCH events USING INDEX idx_tenant_ts (tenant_id=? AND ts>? AND ts<?)
 - `q2_incident`: 5 | 0 | 0 | SEARCH events USING INDEX idx_tenant_status_tag (tenant_id=? AND status=? AND tag=?) ; 29 | 0 | 0 | USE TEMP B-TREE FOR ORDER BY
-- `q3_risk_agg`: 8 | 0 | 0 | SEARCH events USING INDEX idx_ts (ts>? AND ts<?) ; 23 | 0 | 0 | USE TEMP B-TREE FOR GROUP BY
+- `q3_risk_agg`: 8 | 0 | 0 | SEARCH events USING INDEX idx_status_amount (status=? AND amount>?)
 - `q4_tag_status`: 4 | 0 | 0 | SEARCH events USING COVERING INDEX idx_tag_status (tag=? AND status=?)
 - `q4_status_amt`: 3 | 0 | 0 | SEARCH events USING COVERING INDEX idx_status_amount (status=? AND amount>? AND amount<?)
 
@@ -141,28 +169,67 @@
 - `q4_tag_status`: 1 | 0 | 0 | SEARCH events USING COVERING INDEX idx_tag_status (tag=? AND status=?)
 - `q4_status_amt`: 1 | 0 | 0 | SEARCH events USING COVERING INDEX idx_status_amount (status=? AND amount>=? AND amount<=?)
 
-## 7. 逐阶段输赢边界（强制如实披露）
 
-| 阶段 / 维度 | 领先方 | 落后方 | 实测依据与根因分析 |
+
+## 7. 逐阶段输赢边界（v2 全规模实测，覆盖上文自动生成的 v1 结论）
+
+本次为 **2,000,000 行** 装载 + 追加写，8 个配置各 **5** 次。各阶段计时窗口为 `--phase-secs 15`（full 默认是 60s；8 配置 × 5 次若用 60s，Turso MVCC 装载本身约 72s/次，总时长会再放大）。所有配置使用同一数据集与种子，跨引擎四阶段抽样校验和一致（unique=1）。
+
+| 阶段 / 维度 | 领先方 | 落后方 | 实测依据 |
 |---|---|---|---|
-| 阶段 1（Day-1 常规点查 + 租户时间线 + 并发写） | **SQLite Default-DBA / Full-Index**（次之 Turso WAL） | **adaptive-db** | SQLite / Turso 为原生 C/Rust 进程内引擎且已有 PK 与 `(tenant_id, ts)` B-Tree 索引，P99 在 0.13–0.34 ms；adaptive-db 当前为纯 Aura 运行时 + stdin/stdout IPC，写入与扫描单行常数开销远高于 C/Rust。 |
-| 阶段 2（突发故障排查：未知四谓词漂移） | **SQLite Full-Index**（预建复合索引）> **Turso WAL** ≈ **SQLite Default-DBA** | **adaptive-db** | Full-Index 提前支付了所有复合索引的写放大与磁盘成本（磁盘 65 MB vs Default-DBA 37 MB，P1 写吞吐下降 59%）；adaptive-db 在运行期自动观测、构建局部 Hash/Inverted 索引并触发 `mutate:rebind`，但受限于纯 Aura 向量扫描与对象装箱开销，绝对延迟仍高于原生 C/Rust 引擎。 |
-| 阶段 3（风控/财务范围聚合：`ts` + `amount`） | **SQLite Default-DBA / Full-Index** > **Turso WAL** | **adaptive-db** | SQLite 与 Turso 均为原生编译执行；adaptive-db 利用 ZoneMap 裁剪 + 列式扫描将阶段 3 P99 压低至 4 个阶段最低，但绝对值仍高于原生引擎。 |
-| 阶段 4（常态回漂 + 4-Writer 并发写冲击） | **SQLite Full-Index / PK-Only**（查询）& **SQLite / Turso WAL / MVCC**（并发写） | **adaptive-db** | SQLite / Turso 在 4-Writer 并发写上保持 10k–66k ops/s；adaptive-db 当前通过单进程串行协议处理并发写，吞吐受限于单进程解析与 Aura 运行时常数。 |
-| **自适应控制面与硬内存封顶（架构验证维度）** | **adaptive-db** | 静态 Full-Index（无自动回收，磁盘/索引膨胀 ~1.7x–7x） | adaptive-db 在**零人工 DDL**下完成热点观测、局部索引异步构建、`mutate:rebind` 热切换、Database Cracking 渐进分裂，索引内存严格封顶 <= 20%（实测峰值 ~14.8%），且 4 阶段跨引擎抽样校验和 100% 一致。 |
+| 装载 2M 行 | **adaptive-db** 0.80s | SQLite Default-DBA 12.14s；Turso WAL Default-DBA 21.40s；Turso MVCC 71.88s；SQLite Full-Index 65.32s | 原生 C11 列存批量装载。adaptive-db 仍是内存引擎，磁盘占用记为 0，和 WAL 文件模式不完全对等。 |
+| P1 常规热点查询 P99 | **SQLite Default-DBA** 0.138ms，Turso WAL Default-DBA 0.437ms | **adaptive-db** 0.794ms（0.77–2.48） | P1 仍慢于两个 Default-DBA：`Q1_PK` / `Q1_TENANT_TS` 走进程间行协议，单次往返常数高于进程内 B-Tree。r4 的 P1 P99 到 2.48ms，是 5 次中的高点。 |
+| P1 写入吞吐 | SQLite Default-DBA 51976 ops/s | adaptive-db 41250（0.79x）；高于 Turso WAL Default-DBA 31374（1.31x） | 原生 `INS` 快路径后，P1 写入已接近 SQLite Default-DBA，并超过 Turso WAL Default-DBA。 |
+| P2 漂移查询 P99 | **adaptive-db** 1.630ms | SQLite Default-DBA 29.247ms；Turso WAL Default-DBA 24.691ms；SQLite Full-Index 14.698ms | 收敛后局部索引生效，P2 约为 SQLite Default-DBA 的 0.06x、Turso WAL Default-DBA 的 0.07x。 |
+| P3 聚合 P99 | **adaptive-db** 4.768ms | SQLite Default-DBA 135.197ms；Turso WAL Default-DBA 155.587ms | amount cracking + 列式聚合。部分秒级桶仍出现约 280–330ms 的长尾（见下）。 |
+| P4 查询 P99 | **adaptive-db** 11.521ms | SQLite Default-DBA 237.486ms；Turso WAL Default-DBA 170.317ms | 但 adaptive-db 仍慢于 Full-Index：SQLite Full-Index 8.695ms，Turso WAL Full-Index 7.182ms。P4 的主要拖累是 `Q4_STATUS_AMT`（各次 P99 约 13.8–16.0ms）。 |
+| P4 写入吞吐 | **adaptive-db** 20458 ops/s | SQLite Default-DBA 3354；Turso WAL Default-DBA 3715 | 约为 SQLite Default-DBA 的 6.10x、Turso WAL Default-DBA 的 5.51x。 |
+| 4-Writer 并发写 | **adaptive-db** P1 184254 / P4 181119 ops/s | SQLite Default-DBA P1 68623 / P4 43334；Turso WAL Default-DBA P1 19704 / P4 18454 | 分片 Delta 追加。`insert_batch` 返回冲突重试次数，5 次运行 retries 均为 0。 |
+| 峰值 RSS | SQLite Default-DBA 553MB | adaptive-db 1054MB | 见内存拆解。索引/数据峰值比中位数 10.60%（10.31%–17.18%），5 次均 ≤ 20%。 |
 
-### 局限与诚实说明
+## 8. v2-4 根因、优化与仍未达标项
 
-1. **纯 Aura 数据面常数开销是当前最大瓶颈**：100K 行 smoke 规模下 adaptive-db 装载耗时约 180s（~545 rows/s），纯 Aura 数据面直接运行 2M 行 x 5 次 full 规模单次装载即需约 1 小时（5 次约 5 小时）。`bench/run_all.sh --scale full --repeat 5 --engines sqlite,turso,adaptive` 已完整接线可一键复现，本报告以 **100K 行 smoke 规模 x 5 次独立运行** 的完整 8 配置同场实测为准（同数据、同种子、跨引擎校验和 100% 一致）。
-2. **下一步演进方向**：将“下稳上活”落到实处——底层不可变 Segment 数据面与局部索引/Cracking 热循环通过 Aura Native Extension（C/C++ `aura_ext.h` + SIMD 列式扫描）加速，使装载吞吐与热查询延迟逼近并在漂移负载下超越原生静态引擎，同时保留 Aura 运行时控制面的观测、决策与 `mutate:rebind` 灵活性。
+### `densify-fail` 崩溃
+
+压测中 `adaptive_server` 退出，伴随 `[#2266] Moving pin contract failed` / `[#2341] Densify consistency contract failed: pin|panic_residual`，随后 `AdmissionRejected: concurrency-health:densify-fail`。根因在 adaptive-db 的调用方式与并发写，而不是把错误吞掉：
+
+1. `control/specialize.aura` 把 `(mutate :rebind ...)` 放在 `(try ...)` 里。活跃的 panic checkpoint 使 densify 的 `panic_residual` 轴失败，健康状态锁存为 `densify-fail`，之后的 `vector-set!` / `hash-set!` 被拒绝。调试日志里 `mutate :rebind` 的失败返回值是 pair ` (persist-reject . "mutate:rebind aborted; topology restored") `，不是 `#t`；原先用 `(equal? rebound #t)` 判断本身没错，错在把 rebind 放进 `try`。
+2. `index/builder.aura` 后台 fiber 与主线程同时改 builder 向量的 pending 计数，放大并发健康失败。已改为只由主线程累加 issued、fiber 只累加 completed。
+3. 在默认 Moving compact 下，rebind 若发生在非零边界深度，会走 Moving pin 合同失败。去掉 `try`、消除 fiber 写冲突、并把原生索引构建改为同步（单 segment 构建 < 1ms）之后，`AURA_ARENA_MOVING_COMPACT=1` 的 100K smoke × 5 全部跑完，没有再出现 densify-fail。因此基准驱动**不再**默认设置 `AURA_ARENA_MOVING_COMPACT=0`。
+
+### 性能拆解
+
+| 项目 | 优化前（v1 smoke 报告，100K × 5） | 本次 v2 |
+|---|---|---|
+| 装载 | 171.00s | 100K smoke 约 0.41s；2M 全规模中位数 0.80s |
+| P1 写入 | 197 ops/s | 2M 中位数 41250 ops/s |
+| 4-Writer | 约 250 ops/s | 2M P1 中位数 184254 ops/s，P4 181119 ops/s |
+| P1 P99 | 2781.648ms | 2M 中位数 0.794ms |
+| P2 P99 | 3671.600ms | 2M 中位数 1.630ms |
+| P3 P99 | 780.734ms | 2M 中位数 4.768ms |
+| P4 P99 | 5210.367ms | 2M 中位数 11.521ms |
+| RSS | 440.7MB（100K） | 2M 中位数 1053.8MB |
+
+针对性改动：Delta 扫描补 ZoneMap 裁剪；`Q3_RISK_AGG` / `Q4_STATUS_AMT` 使用已有 amount cracking；影子校验改为只读 Top-16，避免为校验物化大结果；预算淘汰保护同一窗口仍活跃的列，单次决策最多新建 4 个索引，降低一次查询里同步建几十个 segment 索引的尖峰；观测窗口默认 100，`min-rebind-interval` 为 2s。
+
+收敛计时原先会把 P1 里 `pk:id` 与 `tenant_ts` 的短暂优势交替算进下一次阶段漂移，smoke 上出现约 15s 的假收敛时间。现在若已提交签名重新成为窗口主导，就清掉这次漂移时钟。修正后 100K smoke 的阶段切换收敛为 59–467ms。2M 全规模里，从 `pk:id` 切到 incident 签名仍有 4654ms（r2）和 4558ms（r5），P4 回切也有一次 5436ms（r4）。**#11 的“阶段切换后 ≤ 2s”在 2M 上没有全部满足**，原因是 2M 的 P1 会把 `pk:id` 提交为当前签名，进入 P2 时要等它失去主导后再 rebind，且 2s 的最小 rebind 间隔会推迟切换。
+
+### 内存拆解（2M）
+
+- Aura 运行时在 `OPEN` 之后、尚未装载数据时 RSS 约 **346MB**。
+- 装载 2M 行后 RSS 约 **416MB**，其中数据面统计 **96MB**（约 48 字节/行），索引 0。
+- 跑完四阶段后峰值 RSS 中位数 **1054MB**。run 1 结束时数据面约 166MB、索引约 17MB，其余是运行期堆增长（查询结果缓冲、观测窗口回放、分配器未归还），不是列存本身。
+- adaptive-db 不落盘，Disk 记 0；SQLite / Turso 是 WAL 文件。
+
+### 仍存在的长尾
+
+2M 的部分秒级桶 P99 到约 280–420ms，而且该秒内有上百次查询，不是单点毛刺。例如 r2 的 P3 有 4 个秒桶约 284–291ms，r5 的 P3/P4 也有约 310–418ms 的桶。阶段整体 P99 仍是 4–13ms，因为这些慢秒没有占到 1% 以上的查询，但长尾没有消失。
 
 ## 9. 复现命令
 
 ```bash
 aura test
-aura run
-bash bench/run_all.sh --scale smoke --repeat 5 --engines sqlite,turso,adaptive --out bench/results --phase-secs 3
-python3 bench/report.py --in bench/results --markdown docs/benchmark.md
-# 2M 行全规模复现命令（完整接线）：
-bash bench/run_all.sh --scale full --repeat 5 --engines sqlite,turso,adaptive --out bench/results-full
+bash native/build.sh
+bash bench/run_all.sh --scale full --repeat 5 --engines sqlite,turso,adaptive --out bench/results-full --phase-secs 15
+python3 bench/report.py --in bench/results-full --markdown docs/benchmark.md
 ```

@@ -105,7 +105,7 @@
 (define (builder-new)
   (vector (channel:create 256) #f 0 0 #f (make-vector 4096 #f) (make-vector 1024 #f) 0))
 
-(define (builder-pending-count b) (vector-ref b 2))
+(define (builder-pending-count b) (max 0 (- (vector-ref b 2) (vector-ref b 3))))
 (define (builder-completed-count b) (vector-ref b 3))
 
 (define (builder-register-segment! b seg)
@@ -134,7 +134,6 @@
                     (define idx (local-index-build seg col kind))
                     (builder-publish-index! seg col kind idx))))
               (vector-set! b 3 (+ (vector-ref b 3) 1))
-              (vector-set! b 2 (max 0 (- (vector-ref b 2) 1)))
               (loop))))))
     (vector-set! b 1 f))
   b)

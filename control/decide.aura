@@ -4,7 +4,8 @@
 (export decider-new decider-step! decider-log decider-extract-plan
         decider-set-budget-ratio! decider-budget-ratio
         decider-pin! decider-enforce-budget!
-        decider-churn-counts)
+        decider-churn-counts
+        decider-convergence-log decider-note-phase! decider-note-cold-max!)
 
 (require "storage/segment" all:)
 (require "storage/catalog" all:)
@@ -65,8 +66,31 @@
 ;;   8: churn-map (hash "col:kind" -> build+drop count for thrashing metrics)
 ;;   9: min-ttl-windows (default 2)
 ;;  10: cooldown-windows (default 3)
+;; v2-4:
+;;  11: committed-sig (signature the control plane is currently tuned for, "" if none)
+;;  12: pending-sig (challenger signature seen in the previous decision, for 2-window confirmation)
+;;  13: pending-count
+;;  14: phase-start-ms (timestamp when the committed signature lost dominance / drift began)
+;;  15: cold-max-us (max query latency observed since phase-start, fed by the driver)
+;;  16: convergence-log (list of hashes, newest first)
+;;  17: window-query-count accumulator for convergence window length
+;;  18: last decision timestamp ms
 (define (decider-new)
-  (vector 4 '() 0 0.20 (make-hash) (make-hash) (make-hash) (make-hash) (make-hash) 2 3))
+  (vector 4 '() 0 0.20 (make-hash) (make-hash) (make-hash) (make-hash) (make-hash) 2 3
+          "" "" 0 0 0 '() 0 0))
+
+(define (decider-convergence-log dec) (reverse (vector-ref dec 16)))
+
+(define (decider-note-cold-max! dec us)
+  (when (> us (vector-ref dec 15)) (vector-set! dec 15 us))
+  #t)
+
+;; Called by the driver when it observes a workload phase boundary (optional).
+(define (decider-note-phase! dec)
+  (vector-set! dec 14 (current-time-ms))
+  (vector-set! dec 15 0)
+  (vector-set! dec 17 0)
+  #t)
 
 (define (decider-log dec) (reverse (vector-ref dec 1)))
 (define (decider-budget-ratio dec) (vector-ref dec 3))
@@ -208,7 +232,65 @@
   (vector-set! dec 2 win)
   (define segs (catalog-segments (hash-ref db "catalog")))
   (define budget (inexact->exact (floor (* (vector-ref dec 3) (total-data-bytes db)))))
-  (define top (observer-top-scan-pred obs (vector-ref dec 0)))
+  (define raw-top (observer-top-scan-pred obs (vector-ref dec 0)))
+  (define dom (observer-dominant-sig obs))
+  (define committed (vector-ref dec 11))
+  (define win-q (observer-window-queries obs))
+  (vector-set! dec 17 (+ (vector-ref dec 17) win-q))
+  ;; Drift detection: committed signature lost dominance -> start convergence clock.
+  ;; If the committed signature becomes dominant again before a rebind, the earlier
+  ;; loss was transient (e.g. P1 mixes pk and tenant_ts) and must not be charged to
+  ;; the next real phase drift.
+  (when (and (> (string-length committed) 0) dom
+             (string=? (car dom) committed)
+             (> (vector-ref dec 14) 0))
+    (vector-set! dec 14 0)
+    (vector-set! dec 15 0)
+    (vector-set! dec 17 0))
+  (when (and (> (string-length committed) 0) dom
+             (not (string=? (car dom) committed))
+             (= (vector-ref dec 14) 0))
+    (vector-set! dec 14 (current-time-ms))
+    (vector-set! dec 15 0)
+    (vector-set! dec 17 win-q))
+  ;; Workload-aware target selection (v2-4):
+  ;;  * If one signature dominates the window (>= 50%), tune for it. A minority
+  ;;    unindexed shape cannot displace a dominant shape that is already served.
+  ;;  * In a mixed window (no majority), keep the committed signature while it
+  ;;    still holds >= 15% of the window and is served; only a challenger that is
+  ;;    itself unindexed and wins two consecutive decisions may displace it.
+  (define dom-share (if dom (observer-sig-share obs (car dom)) 0.0))
+  (define committed-share (observer-sig-share obs committed))
+  (define (sig->top sg)
+    (let ((sample (hash-ref (vector-ref obs 5) sg #f)))
+      (if sample (list sg (hash-ref (vector-ref obs 4) sg 0) (hash-ref (vector-ref obs 3) sg 0) sample) #f)))
+  (define top
+    (cond
+      ((and dom (>= dom-share 0.5))
+       (if (and raw-top (string=? (car raw-top) (car dom)))
+           raw-top
+           (if (string=? (car dom) committed)
+               #f
+               (let ((t (sig->top (car dom))))
+                 (if t t raw-top)))))
+      ((and (> (string-length committed) 0) (>= committed-share 0.15)
+            (or (not raw-top) (not (string=? (car raw-top) committed))))
+       (if (and raw-top (string=? (vector-ref dec 12) (car raw-top)) (>= (vector-ref dec 13) 1)
+                (> (observer-sig-share obs (car raw-top)) committed-share))
+           raw-top
+           (begin
+             (when raw-top
+               (if (string=? (vector-ref dec 12) (car raw-top))
+                   (vector-set! dec 13 (+ (vector-ref dec 13) 1))
+                   (begin
+                     (vector-set! dec 12 (car raw-top))
+                     (vector-set! dec 13 1)))
+               (dec-log! dec "hysteresis-hold" (car raw-top) (total-index-bytes segs) budget))
+             #f)))
+      (else raw-top)))
+  (when top
+    (vector-set! dec 12 "")
+    (vector-set! dec 13 0))
   (when top
     (let* ((sig (car top))
            (scan-cnt (car (cdr top)))
@@ -221,12 +303,37 @@
            (shadow-map (vector-ref dec 7))
            (pending-bytes 0))
       ;; 1. Phase-shift cold index GC (respecting min-ttl & hysteresis)
-      (when (not (null? active-cols))
-        (evict-cold-indexes! dec db active-cols))
+      ;; Protect columns still referenced by any query shape holding >= 10% of the window,
+      ;; so mixed/jittery workloads do not evict indexes that are still serving traffic.
+      (define keep-cols
+        (let ((extra (observer-active-cols obs 0.10)))
+          (append active-cols extra)))
+      (when (not (null? keep-cols))
+        (evict-cold-indexes! dec db keep-cols))
+      ;; Collect all col:kind keys belonging to active keep-cols so evict-budget does not
+      ;; ping-pong evict co-active indexes in mixed workloads (e.g. Phase 4).
+      (define protect-cks
+        (let ((acc active-cks))
+          (let sloop ((ss segs))
+            (when (not (null? ss))
+              (let ((imap (segment-indexes (car ss))))
+                (let kloop ((ks (hash-keys imap)))
+                  (when (not (null? ks))
+                    (let* ((ck (car ks))
+                           (idx (hash-ref imap ck #f)))
+                      (when (and idx (vector? idx)
+                                 (member (vector-ref idx 1) keep-cols)
+                                 (not (member ck acc)))
+                        (set! acc (cons ck acc))))
+                    (kloop (cdr ks)))))
+              (sloop (cdr ss))))
+          acc))
       ;; 2. Build recommended local indexes with shadow-trial, amortized benefit, cooldown, and hard 20% budget
+      ;; Cap per-step builds to 12 newest segments so no single query stalls on 50+ segment rebuilds.
+      (define builds-budget 4)
       (when (and (not (null? plan)) (not (null? segs)))
         (let ploop ((ps plan))
-          (when (not (null? ps))
+          (when (and (not (null? ps)) (> builds-budget 0))
             (let* ((col (car (car ps)))
                    (kind (cdr (car ps)))
                    (ck (local-index-key col kind))
@@ -235,11 +342,12 @@
                   (dec-log! dec "cooldown-skip" ck (total-index-bytes segs) budget)
                   (let* ((shadow-done? (hash-ref shadow-map ck #f))
                          ;; Shadow trial: first build ONLY on the hottest (newest) segment;
-                         ;; on subsequent window, promote to remaining segments if amortized benefit passes.
-                         (target-segs (if shadow-done? segs (list (car (reverse segs)))))
+                         ;; on subsequent window, promote to remaining segments (newest first).
+                         (rev-segs (reverse segs))
+                         (target-segs (if shadow-done? rev-segs (list (car rev-segs))))
                          (built-any #f))
                     (let sloop ((ss target-segs))
-                      (when (not (null? ss))
+                      (when (and (not (null? ss)) (> builds-budget 0))
                         (let* ((seg (car ss))
                                (sid (segment-id seg))
                                (fkey (string-append (number->string sid) ":" ck)))
@@ -248,10 +356,11 @@
                             (if (and shadow-done? (not (amortized-benefit-ok? seg kind scan-cnt est)))
                                 (dec-log! dec "amortize-skip" fkey (total-index-bytes segs) budget)
                                 ;; Enforce hard memory budget BEFORE building (accounting for in-flight pending-bytes)!
-                                (if (decider-enforce-budget! dec db (+ pending-bytes est) active-cks "evict-budget")
+                                (if (decider-enforce-budget! dec db (+ pending-bytes est) protect-cks "evict-budget")
                                     (begin
                                       (build-fn db sid col kind)
                                       (set! pending-bytes (+ pending-bytes est))
+                                      (set! builds-budget (- builds-budget 1))
                                       (hash-set! created fkey win)
                                       (bump-churn! dec ck)
                                       (set! built-any #t)
@@ -269,6 +378,31 @@
         (define body (build-specialized-body sig))
         (define ok (specializer-try-rebind! sp db sig body sample-pred generic-fn fast-fn
                                             (string-append "hot-sig:" sig ":scans=" (number->string scan-cnt))))
-        (dec-log! dec (if ok "rebind" "rebind-rejected") sig (total-index-bytes segs) budget))))
+        (dec-log! dec (if ok "rebind" "rebind-rejected") sig (total-index-bytes segs) budget)
+        (when ok
+          (define now (current-time-ms))
+          (define pstart (vector-ref dec 14))
+          (define conv-ms (if (> pstart 0) (- now pstart) 0))
+          (define ev (make-hash))
+          (hash-set! ev "win" win)
+          (hash-set! ev "from" committed)
+          (hash-set! ev "to" sig)
+          (hash-set! ev "trigger" (observer-trigger-reason obs))
+          (hash-set! ev "convergence_ms" conv-ms)
+          (hash-set! ev "window_queries" (vector-ref dec 17))
+          (hash-set! ev "cold_scan_ms" (/ (vector-ref obs 9) 1000.0))
+          (hash-set! ev "cold_max_ms" (/ (vector-ref dec 15) 1000.0))
+          (hash-set! ev "ts_ms" now)
+          (vector-set! dec 16 (cons ev (vector-ref dec 16)))
+          (dec-log! dec "converge"
+                    (string-append sig ":trigger=" (observer-trigger-reason obs)
+                                   ":conv_ms=" (number->string conv-ms)
+                                   ":window_queries=" (number->string (vector-ref dec 17))
+                                   ":cold_scan_ms=" (number->string (/ (vector-ref obs 9) 1000.0)))
+                    (total-index-bytes segs) budget)
+          (vector-set! dec 14 0)
+          (vector-set! dec 15 0)
+          (vector-set! dec 17 0))
+        (when ok (vector-set! dec 11 sig)))))
   (observer-reset-window! obs)
   #t)
